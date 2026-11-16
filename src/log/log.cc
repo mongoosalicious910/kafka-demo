@@ -62,22 +62,34 @@ Res<int64_t> Log::append(std::span<uint8_t> batch, int32_t leaderEpoch) {
   store<int64_t>(batch.data() + kBaseOffset, base);
   store<int32_t>(batch.data() + kLeaderEpoch, leaderEpoch);
 
+  if (Err e = writeAt(batch.data(), batch.size(), base); e != Err::OK) return {e};
+  return {Err::OK, base};
+}
+
+Err Log::writeAt(const uint8_t* data, size_t n, int64_t base) {
   auto segs = segments();
   Segment* active = segs->back().get();
-  if (active->size() > 0 && (active->size() + int64_t(batch.size()) > cfg_.segmentBytes ||
+  if (active->size() > 0 && (active->size() + int64_t(n) > cfg_.segmentBytes ||
                              nowMs() - active->createdMs >= cfg_.segmentMs || active->indexFull())) {
     auto [e, s] = Segment::open(dir_, base, cfg_);
-    if (e != Err::OK) return {e};
+    if (e != Err::OK) return e;
     Segments next = *segs;
     next.push_back(s);
     publish(std::move(next));
     active = s.get();
   }
+  if (Err e = active->append(data, n, base); e != Err::OK) return e;
+  leo_.store(base + load<int32_t>(data + kLastOffsetDelta) + 1, std::memory_order_release);
+  return Err::OK;
+}
 
-  if (Err e = active->append(batch.data(), batch.size(), base); e != Err::OK)
-    return {e};
-  leo_.store(base + load<int32_t>(batch.data() + kLastOffsetDelta) + 1, std::memory_order_release);
-  return {Err::OK, base};
+Err Log::appendReplicated(std::span<const uint8_t> batch) {
+  if (batch.size() > kMaxBatchSize) return Err::BATCH_TOO_LARGE;
+  if (!validate(batch)) return Err::INVALID_BATCH;
+  int64_t base = load<int64_t>(batch.data() + kBaseOffset);
+  // A gap or an overlap means the follower is not where it thought it was.
+  if (base != leo_.load(std::memory_order_relaxed)) return Err::OFFSET_OUT_OF_RANGE;
+  return writeAt(batch.data(), batch.size(), base);
 }
 
 Res<std::vector<uint8_t>> Log::read(int64_t offset, int32_t maxBytes) const {

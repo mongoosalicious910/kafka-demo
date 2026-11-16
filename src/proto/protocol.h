@@ -12,7 +12,12 @@ namespace ob {
 //   response payload: int32 correlationId, int16 errorCode, body
 // All integers little-endian, matching the on-disk record format.
 
-enum class Api : int16_t { Produce = 0, Fetch = 1, Metadata = 2, CreateTopic = 3, ListOffsets = 4 };
+enum class Api : int16_t {
+  Produce = 0, Fetch = 1, Metadata = 2, CreateTopic = 3, ListOffsets = 4,
+  // Read-only replica introspection. Tests assert on it, and the demo console
+  // renders from it; nothing in the data path depends on it.
+  DescribePartition = 5,
+};
 
 // Wire error codes. Err (log layer) maps into this space; values are stable.
 enum class Code : int16_t {
@@ -25,6 +30,8 @@ enum class Code : int16_t {
   TopicAlreadyExists = 6,
   IoError = 7,
   InvalidRequest = 8,
+  NotEnoughReplicas = 9,
+  NotLeaderOrFollower = 10,
 };
 Code codeOf(Err e);
 const char* codeName(Code c);
@@ -144,6 +151,13 @@ struct ListOffsetsReq {
 struct ListOffsetsResp {
   Code code = Code::None;
   int64_t offset = 0;
+};
+
+struct PartitionDesc {
+  int32_t brokerId = 0, leaderId = 0, leaderEpoch = 0;
+  bool isLeader = false;
+  int64_t logStartOffset = 0, logEndOffset = 0, highWatermark = 0;
+  std::vector<int32_t> isr;
 };
 
 }  // namespace ob

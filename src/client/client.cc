@@ -112,6 +112,34 @@ Res<std::vector<uint8_t>> Conn::call(Api api, const std::vector<uint8_t>& body, 
   }
 }
 
+Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t partition) {
+  Writer w;
+  w.putStr(topic);
+  w.put<int32_t>(partition);
+  auto res = c.call(Api::DescribePartition, w.buf, 5000);
+  if (res.err != Err::OK) return {res.err, {}};
+  Reader r(res.value.data(), res.value.size());
+  if (Code(r.get<int16_t>()) != Code::None) return {Err::IO, {}};
+  PartitionDesc d;
+  d.brokerId = r.get<int32_t>();
+  d.leaderId = r.get<int32_t>();
+  d.leaderEpoch = r.get<int32_t>();
+  d.isLeader = r.get<int8_t>() != 0;
+  d.logStartOffset = r.get<int64_t>();
+  d.logEndOffset = r.get<int64_t>();
+  d.highWatermark = r.get<int64_t>();
+  int32_t n = r.get<int32_t>();
+  for (int32_t i = 0; i < n && !r.bad; ++i) d.isr.push_back(r.get<int32_t>());
+  return r.bad ? Res<PartitionDesc>{Err::IO, {}} : Res<PartitionDesc>{Err::OK, std::move(d)};
+}
+
+Res<PartitionDesc> describePartition(const std::string& host, int32_t port,
+                                     const std::string& topic, int32_t partition) {
+  Conn c;
+  if (Err e = c.connect(host, port); e != Err::OK) return {e, {}};
+  return describePartition(c, topic, partition);
+}
+
 // ---- Producer -------------------------------------------------------------
 
 Err Producer::connect() {
@@ -139,18 +167,25 @@ Err Producer::refreshMetadata() {
   if (res.err != Err::OK) return res.err;
   Reader r(res.value.data(), res.value.size());
   if (Code(r.get<int16_t>()) != Code::None) return Err::IO;
-  (void)r.get<int32_t>();
-  (void)r.getStr();
-  (void)r.get<int32_t>();
+  int32_t nb = r.get<int32_t>();
+  brokers_.clear();
+  for (int32_t i = 0; i < nb && !r.bad; ++i) {
+    int32_t id = r.get<int32_t>();
+    std::string host = r.getStr();
+    int32_t port = r.get<int32_t>();
+    brokers_[id] = {host, port};
+  }
   int32_t nt = r.get<int32_t>();
   partitions_.clear();
+  leaders_.clear();
   for (int32_t i = 0; i < nt && !r.bad; ++i) {
     std::string name = r.getStr();
     int32_t np = r.get<int32_t>();
     for (int32_t p = 0; p < np && !r.bad; ++p) {
-      (void)r.get<int32_t>();
-      (void)r.get<int32_t>();
-      (void)r.get<int32_t>();
+      int32_t idx = r.get<int32_t>();
+      int32_t leaderId = r.get<int32_t>();
+      (void)r.get<int32_t>();  // leaderEpoch
+      leaders_[{name, idx}] = leaderId;
     }
     partitions_[name] = np;
   }

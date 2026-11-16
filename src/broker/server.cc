@@ -32,7 +32,6 @@ Err Server::listenOn(int32_t port) {
   socklen_t sl = sizeof a;
   if (::getsockname(listenFd_, reinterpret_cast<sockaddr*>(&a), &sl) != 0) return Err::IO;
   port_ = ntohs(a.sin_port);
-  broker_.setPort(port_);
   if (::listen(listenFd_, 64) != 0) return Err::IO;
   if (!setNonBlocking(listenFd_)) return Err::IO;
   return Err::OK;
@@ -111,6 +110,7 @@ void Server::closeConn(int fd) {
 
 void Server::runLoop() {
   running_ = true;
+  fetcher_.build();
   std::vector<Deferred> ready;
   std::vector<pollfd> pfds;
   while (!stop_.load(std::memory_order_acquire)) {
@@ -118,12 +118,17 @@ void Server::runLoop() {
     pfds.push_back({listenFd_, POLLIN, 0});
     for (auto& [fd, c] : conns_)
       pfds.push_back({fd, short(POLLIN | (c.out.empty() ? 0 : POLLOUT)), 0});
+    // Outbound replica-fetch sockets share this loop, so only one thread ever
+    // appends to a Log.
+    const size_t serverFds = pfds.size();
+    fetcher_.addPollFds(pfds);
 
     int rc = eintr([&] { return ::poll(pfds.data(), pfds.size(), 20); });
     if (rc < 0) break;
 
     std::vector<int> dead;
-    for (auto& pf : pfds) {
+    for (size_t i = 0; i < serverFds; ++i) {
+      const pollfd& pf = pfds[i];
       if (!pf.revents) continue;
       if (pf.fd == listenFd_) {
         acceptNew();
@@ -141,9 +146,12 @@ void Server::runLoop() {
     }
     for (int fd : dead) closeConn(fd);
 
-    // Wake parked fetches whose data arrived, or whose deadline passed.
+    fetcher_.handleEvents(pfds.data() + serverFds, pfds.size() - serverFds);
+    fetcher_.tick();
+
+    // ISR maintenance, plus parked produce/fetch whose condition now holds.
     ready.clear();
-    broker_.collectReady(ready);
+    broker_.tick(ready);
     for (auto& d : ready) queue(d.connId, d.corrId, d.body);
     for (auto& [fd, c] : conns_)
       if (!c.out.empty()) drain(c);

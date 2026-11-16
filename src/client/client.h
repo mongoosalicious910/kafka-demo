@@ -32,6 +32,11 @@ class Conn {
   int32_t nextCorr_ = 1;
 };
 
+// Queries one broker about one partition replica. Read-only.
+Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t partition);
+Res<PartitionDesc> describePartition(const std::string& host, int32_t port,
+                                     const std::string& topic, int32_t partition);
+
 struct RecordMeta {
   std::string topic;
   int32_t partition = 0;
@@ -75,6 +80,8 @@ class Producer {
   ProducerConfig cfg_;
   Conn conn_;
   std::map<std::string, int32_t> partitions_;              // topic -> count
+  std::map<int32_t, std::pair<std::string, int32_t>> brokers_;        // id -> host:port
+  std::map<std::pair<std::string, int32_t>, int32_t> leaders_;        // partition -> broker id
   std::map<std::pair<std::string, int32_t>, Batch> accum_;
   std::map<std::string, int32_t> sticky_;                  // topic -> current partition
 };

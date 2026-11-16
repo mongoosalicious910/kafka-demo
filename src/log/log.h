@@ -22,6 +22,10 @@ class Log {
 
   // Assigns offsets by patching baseOffset and leaderEpoch in place.
   Res<int64_t> append(std::span<uint8_t> batch, int32_t leaderEpoch = 0);
+  // Follower path: writes the batch exactly as the leader produced it,
+  // preserving baseOffset and leaderEpoch. Rejects anything that does not
+  // start precisely at the current LEO, so replicas cannot silently diverge.
+  Err appendReplicated(std::span<const uint8_t> batch);
   // Whole batches starting at the one containing offset, up to maxBytes
   // (always at least one batch). Empty if offset == LEO.
   Res<std::vector<uint8_t>> read(int64_t offset, int32_t maxBytes) const;
@@ -40,6 +44,9 @@ class Log {
   using Segments = std::vector<std::shared_ptr<Segment>>;
   Log(std::string dir, const LogConfig& cfg) : dir_(std::move(dir)), cfg_(cfg) {}
   std::shared_ptr<const Segments> segments() const;
+  // Shared tail of both append paths: rolls the active segment if needed and
+  // writes `batch` at `base`.
+  Err writeAt(const uint8_t* data, size_t n, int64_t base);
   void publish(Segments s);
   Err deleteFront(size_t count);
 

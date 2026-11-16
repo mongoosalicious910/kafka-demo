@@ -26,7 +26,9 @@ include(GoogleTest)
 
 add_library(orderbus_core
   src/proto/protocol.cc
+  src/broker/cluster.cc
   src/broker/broker.cc
+  src/broker/fetcher.cc
   src/broker/server.cc
   src/client/client.cc)
 target_include_directories(orderbus_core PUBLIC src)
@@ -42,5 +44,14 @@ target_link_libraries(log_test orderbus_log GTest::gtest_main)
 gtest_discover_tests(log_test)
 
 add_executable(single_broker_test tests/single_broker_test.cc)
+target_include_directories(single_broker_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(single_broker_test orderbus_core GTest::gtest_main)
 gtest_discover_tests(single_broker_test)
+
+# Spawns real broker processes so SIGSTOP/SIGKILL can target individual nodes.
+add_executable(replication_test tests/replication_test.cc)
+target_include_directories(replication_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(replication_test orderbus_core GTest::gtest_main)
+gtest_discover_tests(replication_test
+  PROPERTIES ENVIRONMENT "ORDERBUS_BROKER_BIN=$<TARGET_FILE:orderbus-broker>")
+add_dependencies(replication_test orderbus-broker)

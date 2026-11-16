@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <thread>
 
+#include "broker/cluster.h"
 #include "broker/server.h"
 #include "client/client.h"
 
@@ -31,8 +32,19 @@ class BrokerTest : public ::testing::Test {
     dir = fs::temp_directory_path() /
           ("ob-m2-" + std::to_string(::getpid()) + "-" + std::to_string(++seq));
     fs::create_directories(dir);
-    broker = std::make_unique<Broker>(1, "127.0.0.1", 0, dir.string());
-    ASSERT_EQ(broker->openExistingTopics(), Err::OK);
+  }
+  // A one-broker cluster: it leads every partition and is its own ISR, so
+  // records commit on append and milestone 2 behaviour is unchanged.
+  void start(const std::string& topic, int32_t parts) {
+    std::string text = "broker 1 127.0.0.1 0\ntopic " + topic + " " + std::to_string(parts) + "\n";
+    for (int32_t i = 0; i < parts; ++i)
+      text += "partition " + topic + " " + std::to_string(i) + " leader 1 replicas 1\n";
+    auto cc = ClusterConfig::parse(text);
+    ASSERT_EQ(cc.err, Err::OK);
+    BrokerConfig bc;
+    bc.minInsyncReplicas = 1;
+    broker = std::make_unique<Broker>(1, dir.string(), std::move(cc.value), bc);
+    ASSERT_EQ(broker->openPartitions(), Err::OK);
     server = std::make_unique<Server>(*broker);
     ASSERT_EQ(server->listenOn(0), Err::OK);
     ASSERT_EQ(server->start(), Err::OK);
@@ -60,9 +72,9 @@ int BrokerTest::seq = 0;
 
 // 1. Produce across 3 partitions, read every record back in per-partition order.
 TEST_F(BrokerTest, ProduceAndConsumeAcrossPartitions) {
+  start("orders", 3);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 3), Code::None);
 
   std::vector<RecordMeta> acked;
   for (int i = 0; i < 1000; ++i)
@@ -91,9 +103,9 @@ TEST_F(BrokerTest, ProduceAndConsumeAcrossPartitions) {
 
 // Same key always lands on the same partition, and never via std::hash.
 TEST_F(BrokerTest, KeyRoutingIsStable) {
+  start("orders", 3);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 3), Code::None);
   for (int i = 0; i < 200; ++i) {
     std::string k = "cust-" + std::to_string(i);
     EXPECT_EQ(prod.partitionFor("orders", k), prod.partitionFor("orders", k));
@@ -110,9 +122,9 @@ TEST_F(BrokerTest, KeyRoutingIsStable) {
 
 // 2. Two consumers on one partition, different offsets, neither disturbs the other.
 TEST_F(BrokerTest, ConsumersDoNotAffectEachOther) {
+  start("orders", 1);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 1), Code::None);
   for (int i = 0; i < 50; ++i)
     ASSERT_EQ(prod.send("orders", std::nullopt, "v" + std::to_string(i)), Err::OK);
   ASSERT_EQ(prod.flush(), Err::OK);
@@ -148,9 +160,9 @@ TEST_F(BrokerTest, ConsumersDoNotAffectEachOther) {
 
 // 3. Replay re-reads everything and does not change the log.
 TEST_F(BrokerTest, ReplayLeavesLogUnchanged) {
+  start("orders", 1);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 1), Code::None);
   for (int i = 0; i < 40; ++i)
     ASSERT_EQ(prod.send("orders", std::nullopt, "v" + std::to_string(i)), Err::OK);
   ASSERT_EQ(prod.flush(), Err::OK);
@@ -186,9 +198,9 @@ TEST_F(BrokerTest, ReplayLeavesLogUnchanged) {
 
 // 4. A parked fetch wakes promptly on produce, and does not spin.
 TEST_F(BrokerTest, LongPollWakesOnProduceWithoutSpinning) {
+  start("orders", 1);
   auto setup = makeProducer();
   ASSERT_EQ(setup.connect(), Err::OK);
-  ASSERT_EQ(setup.createTopic("orders", 1), Code::None);
 
   std::atomic<int64_t> wokeAtUs{0};
   std::atomic<bool> gotRecord{false};
@@ -223,9 +235,9 @@ TEST_F(BrokerTest, LongPollWakesOnProduceWithoutSpinning) {
 
 // A parked fetch with no data returns empty at its deadline rather than hanging.
 TEST_F(BrokerTest, LongPollTimesOutEmpty) {
+  start("orders", 1);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 1), Code::None);
   auto cons = makeConsumer("orders", 0);
   ASSERT_EQ(cons.connect(), Err::OK);
   auto t0 = steady_clock::now();
@@ -240,9 +252,9 @@ TEST_F(BrokerTest, LongPollTimesOutEmpty) {
 
 // 5. An oversized batch is rejected, and the log is untouched.
 TEST_F(BrokerTest, OversizedBatchRejected) {
+  start("orders", 1);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 1), Code::None);
 
   Conn raw;
   ASSERT_EQ(raw.connect("127.0.0.1", port), Err::OK);
@@ -267,9 +279,9 @@ TEST_F(BrokerTest, OversizedBatchRejected) {
 
 // Fetching below the log start is a clean error, not a crash.
 TEST_F(BrokerTest, FetchOutOfRange) {
+  start("orders", 1);
   auto prod = makeProducer();
   ASSERT_EQ(prod.connect(), Err::OK);
-  ASSERT_EQ(prod.createTopic("orders", 1), Code::None);
   auto cons = makeConsumer("orders", 0);
   ASSERT_EQ(cons.connect(), Err::OK);
   cons.seek(9999);
@@ -278,25 +290,35 @@ TEST_F(BrokerTest, FetchOutOfRange) {
 
 // 6. Startup refuses a config where a legal batch could never be replicated.
 TEST_F(BrokerTest, StartupRejectsReplicaFetchSmallerThanMaxBatch) {
-  BrokerConfig bad;
-  bad.replicaFetchMaxBytes = int32_t(kMaxBatchSize) - 1;
+  auto cc = ClusterConfig::parse(
+      "broker 1 127.0.0.1 0\ntopic orders 1\npartition orders 0 leader 1 replicas 1\n");
+  ASSERT_EQ(cc.err, Err::OK);
   auto d = dir / "bad";
   fs::create_directories(d);
-  Broker b(2, "127.0.0.1", 0, d.string(), bad);
+
+  BrokerConfig bad;
+  bad.replicaFetchMaxBytes = int32_t(kMaxBatchSize) - 1;
+  bad.minInsyncReplicas = 1;
+  Broker b(1, d.string(), cc.value, bad);
   EXPECT_EQ(b.validateConfig(), Err::INVALID_CONFIG);
-  EXPECT_EQ(b.openExistingTopics(), Err::INVALID_CONFIG);
+  EXPECT_EQ(b.openPartitions(), Err::INVALID_CONFIG);
 
   BrokerConfig good;
   good.replicaFetchMaxBytes = int32_t(kMaxBatchSize);
-  Broker b2(3, "127.0.0.1", 0, d.string(), good);
+  good.minInsyncReplicas = 1;
+  Broker b2(1, d.string(), cc.value, good);
   EXPECT_EQ(b2.validateConfig(), Err::OK);
+
+  // A broker that is not in the cluster config must refuse to start.
+  Broker b3(99, d.string(), cc.value, good);
+  EXPECT_EQ(b3.validateConfig(), Err::INVALID_CONFIG);
 }
 
 // Many producers on one topic at once.
 TEST_F(BrokerTest, ConcurrentProducers) {
+  start("orders", 3);
   auto setup = makeProducer();
   ASSERT_EQ(setup.connect(), Err::OK);
-  ASSERT_EQ(setup.createTopic("orders", 3), Code::None);
 
   constexpr int kProducers = 4, kEach = 150;
   std::vector<std::thread> ts;
