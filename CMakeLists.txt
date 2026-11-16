@@ -24,6 +24,23 @@ enable_testing()
 find_package(GTest REQUIRED)
 include(GoogleTest)
 
+add_library(orderbus_core
+  src/proto/protocol.cc
+  src/broker/broker.cc
+  src/broker/server.cc
+  src/client/client.cc)
+target_include_directories(orderbus_core PUBLIC src)
+target_link_libraries(orderbus_core orderbus_log)
+find_package(Threads REQUIRED)
+target_link_libraries(orderbus_core Threads::Threads)
+
+add_executable(orderbus-broker src/broker/main.cc)
+target_link_libraries(orderbus-broker orderbus_core)
+
 add_executable(log_test tests/log_test.cc)
 target_link_libraries(log_test orderbus_log GTest::gtest_main)
 gtest_discover_tests(log_test)
+
+add_executable(single_broker_test tests/single_broker_test.cc)
+target_link_libraries(single_broker_test orderbus_core GTest::gtest_main)
+gtest_discover_tests(single_broker_test)

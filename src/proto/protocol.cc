@@ -1,0 +1,32 @@
+#include "proto/protocol.h"
+
+namespace ob {
+
+Code codeOf(Err e) {
+  switch (e) {
+    case Err::OK: return Code::None;
+    case Err::OFFSET_OUT_OF_RANGE: return Code::OffsetOutOfRange;
+    case Err::INVALID_BATCH: return Code::InvalidBatch;
+    case Err::BATCH_TOO_LARGE: return Code::BatchTooLarge;
+    case Err::INVALID_CONFIG: return Code::InvalidRequest;
+    case Err::IO: return Code::IoError;
+  }
+  return Code::Unknown;
+}
+
+const char* codeName(Code c) {
+  switch (c) {
+    case Code::None: return "NONE";
+    case Code::Unknown: return "UNKNOWN";
+    case Code::OffsetOutOfRange: return "OFFSET_OUT_OF_RANGE";
+    case Code::InvalidBatch: return "INVALID_BATCH";
+    case Code::BatchTooLarge: return "BATCH_TOO_LARGE";
+    case Code::UnknownTopicOrPartition: return "UNKNOWN_TOPIC_OR_PARTITION";
+    case Code::TopicAlreadyExists: return "TOPIC_ALREADY_EXISTS";
+    case Code::IoError: return "IO_ERROR";
+    case Code::InvalidRequest: return "INVALID_REQUEST";
+  }
+  return "?";
+}
+
+}  // namespace ob
