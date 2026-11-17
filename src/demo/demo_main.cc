@@ -35,6 +35,11 @@ constexpr int kTail = 24;  // blocks shown per machine
 
 std::mutex g_mu;
 std::string g_state = "{}";
+// Ctrl-C terminates this process without unwinding, so the harness destructor
+// never runs and the broker processes are orphaned. Keep their pids somewhere
+// a signal handler can safely reach.
+volatile sig_atomic_t g_childPids[8] = {0};
+
 std::atomic<bool> g_quit{false};
 std::atomic<int> g_cmd{0};  // see Cmd
 enum Cmd { None = 0, KillLeader, FreezeFollower, ThawAll, RestartDead, DropAck, Rewind, Unsafe };
@@ -287,6 +292,12 @@ void liveReader(Bootstrap boot, std::atomic<int64_t>* pos, bool rewindable,
 
 }  // namespace
 
+extern "C" void onInterrupt(int) {
+  for (int i = 0; i < 8; ++i)
+    if (g_childPids[i] > 0) ::kill(pid_t(g_childPids[i]), SIGKILL);
+  ::_exit(0);
+}
+
 int main(int argc, char** argv) {
   std::string bin = "./orderbus-broker", root = "/tmp/orderbus-demo";
   int32_t port = 8777;
@@ -301,6 +312,8 @@ int main(int argc, char** argv) {
     else if (auto v = val("--port=")) port = std::atoi(v);
   }
   ::signal(SIGPIPE, SIG_IGN);
+  ::signal(SIGINT, onInterrupt);
+  ::signal(SIGTERM, onInterrupt);
   std::error_code ec;
   fs::remove_all(root, ec);
 
@@ -314,6 +327,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   S.note("cluster up: three machines, every order copied to all three");
+  for (size_t i = 0; i < h.nodes.size() && i < 8; ++i) g_childPids[i] = h.nodes[i].pid;
 
   Bootstrap boot = h.bootstrap();
   std::thread http(serve, port), load(loadThread, boot), ver(verifyThread, boot),
@@ -339,6 +353,7 @@ int main(int argc, char** argv) {
       int32_t l = h.currentLeader();
       if (l) {
         h.kill9(l);
+        for (size_t i = 0; i < h.nodes.size() && i < 8; ++i) g_childPids[i] = h.nodes[i].pid;
         S.kills.fetch_add(1);
         S.note("operator killed machine " + std::to_string(l) + " (SIGKILL)");
       }
@@ -363,6 +378,7 @@ int main(int argc, char** argv) {
       for (auto& n : h.nodes)
         if (n.dead) {
           h.restart(n.id);
+          for (size_t i = 0; i < h.nodes.size() && i < 8; ++i) g_childPids[i] = h.nodes[i].pid;
           S.note("operator restarted machine " + std::to_string(n.id));
           break;
         }
