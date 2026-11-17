@@ -51,6 +51,7 @@ Res<std::unique_ptr<Log>> Log::open(const std::string& dir, const LogConfig& cfg
   log->leo_.store(next, std::memory_order_release);
   log->start_.store(segs.front()->base, std::memory_order_release);
   log->publish(std::move(segs));
+  if (Err e2 = log->buildEpochMap(); e2 != Err::OK) return {e2};
   return {Err::OK, std::move(log)};
 }
 
@@ -63,6 +64,7 @@ Res<int64_t> Log::append(std::span<uint8_t> batch, int32_t leaderEpoch) {
   store<int32_t>(batch.data() + kLeaderEpoch, leaderEpoch);
 
   if (Err e = writeAt(batch.data(), batch.size(), base); e != Err::OK) return {e};
+  noteEpoch(leaderEpoch, base);
   return {Err::OK, base};
 }
 
@@ -89,7 +91,52 @@ Err Log::appendReplicated(std::span<const uint8_t> batch) {
   int64_t base = load<int64_t>(batch.data() + kBaseOffset);
   // A gap or an overlap means the follower is not where it thought it was.
   if (base != leo_.load(std::memory_order_relaxed)) return Err::OFFSET_OUT_OF_RANGE;
-  return writeAt(batch.data(), batch.size(), base);
+  int32_t epoch = load<int32_t>(batch.data() + kLeaderEpoch);
+  if (Err e = writeAt(batch.data(), batch.size(), base); e != Err::OK) return e;
+  noteEpoch(epoch, base);
+  return Err::OK;
+}
+
+void Log::noteEpoch(int32_t epoch, int64_t base) {
+  if (!epochs_.empty() && epochs_.back().first == epoch) return;
+  // An epoch may only ever start later than the one before it.
+  while (!epochs_.empty() && epochs_.back().first >= epoch) epochs_.pop_back();
+  epochs_.push_back({epoch, base});
+}
+
+int32_t Log::lastEpoch() const {
+  return epochs_.empty() ? -1 : epochs_.back().first;
+}
+
+int64_t Log::endOffsetForEpoch(int32_t epoch) const {
+  for (auto& [e, start] : epochs_)
+    if (e > epoch) return start;  // the first epoch after it begins here
+  return logEndOffset();          // the queried epoch is still the current one
+}
+
+// Walks the log once at open, recording where each epoch begins.
+Err Log::buildEpochMap() {
+  epochs_.clear();
+  int64_t off = logStartOffset(), leo = logEndOffset();
+  while (off < leo) {
+    auto res = read(off, 1 << 20);
+    if (res.err != Err::OK) return res.err;
+    if (res.value.empty()) break;
+    const auto& data = res.value;
+    size_t pos = 0;
+    while (pos + kSize <= data.size()) {
+      int32_t len = load<int32_t>(data.data() + pos + kBatchLength);
+      size_t total = kLogOverhead + size_t(len);
+      if (pos + total > data.size()) break;
+      int64_t base = load<int64_t>(data.data() + pos + kBaseOffset);
+      noteEpoch(load<int32_t>(data.data() + pos + kLeaderEpoch), base);
+      int64_t next = base + load<int32_t>(data.data() + pos + kLastOffsetDelta) + 1;
+      off = next;
+      pos += total;
+    }
+    if (pos == 0) break;  // no progress; stop rather than spin
+  }
+  return Err::OK;
 }
 
 Res<std::vector<uint8_t>> Log::read(int64_t offset, int32_t maxBytes) const {
@@ -149,6 +196,8 @@ Err Log::truncateTo(int64_t offset) {
   if (pos >= 0)
     if (Err e = segs.back()->truncateAt(pos); e != Err::OK) return e;
   publish(std::move(segs));
+  // Drop epochs that began at or after the truncation point.
+  while (!epochs_.empty() && epochs_.back().second >= newLeo) epochs_.pop_back();
   return Err::OK;
 }
 

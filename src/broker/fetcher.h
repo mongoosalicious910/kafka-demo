@@ -27,6 +27,7 @@ class ReplicaFetcher {
   void tick();  // reconnect backoff and issuing the next fetch
 
   int64_t appended() const { return appended_; }
+  int64_t truncations() const { return truncations_; }
 
  private:
   struct Peer {
@@ -38,6 +39,7 @@ class ReplicaFetcher {
     int fd = -1;
     bool connecting = false;
     bool inFlight = false;
+    bool curIsTruncate = false;  // the in-flight request is OffsetForLeaderEpoch
     int32_t corrId = 0;
     std::string curTopic;
     int32_t curPart = 0;
@@ -53,6 +55,7 @@ class ReplicaFetcher {
   Broker& broker_;
   std::vector<Peer> peers_;
   int64_t appended_ = 0;
+  int64_t truncations_ = 0;
 };
 
 }  // namespace ob

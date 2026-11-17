@@ -57,6 +57,13 @@ gtest_discover_tests(replication_test
   PROPERTIES ENVIRONMENT "ORDERBUS_BROKER_BIN=$<TARGET_FILE:orderbus-broker>")
 add_dependencies(replication_test orderbus-broker)
 
+add_executable(truncation_test tests/truncation_test.cc)
+target_include_directories(truncation_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(truncation_test orderbus_core GTest::gtest_main)
+gtest_discover_tests(truncation_test
+  PROPERTIES ENVIRONMENT "ORDERBUS_BROKER_BIN=$<TARGET_FILE:orderbus-broker>")
+add_dependencies(truncation_test orderbus-broker)
+
 add_executable(failover_test tests/failover_test.cc)
 target_include_directories(failover_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(failover_test orderbus_core GTest::gtest_main)

@@ -31,6 +31,7 @@ std::string logDigest(const fs::path& partDir) {
 // 1. acks=all does not return until every in-sync replica holds the record.
 TEST_F(Cluster, AcksAllWaitsForEveryReplica) {
   launch(3, "orders", 1, /*minIsr=*/3);
+  ASSERT_TRUE(waitFor([&] { return currentLeader() == 1; }, 10000));
   Producer prod("127.0.0.1", leaderPort());
   ASSERT_EQ(prod.connect(), Err::OK);
 
@@ -189,6 +190,8 @@ TEST_F(Cluster, ReplicasAreByteIdentical) {
 // silently accepted.
 TEST_F(Cluster, ProduceToFollowerIsRejected) {
   launch(3, "orders", 3, /*minIsr=*/2);
+  // Leadership is granted by the controller, not assumed at startup.
+  ASSERT_TRUE(waitFor([&] { return currentLeader(0) == 1; }, 10000));
   auto onB1 = describe(1, 0);
   ASSERT_EQ(onB1.err, Err::OK);
   EXPECT_TRUE(onB1.value.isLeader);

@@ -35,7 +35,20 @@ class Log {
   size_t segmentCount() const { return segments()->size(); }
 
   // Remove all records at offsets >= offset (rounded down to a batch boundary).
+  // The leader-epoch map is truncated with it, so the two can never disagree.
   Err truncateTo(int64_t offset);
+
+  // --- leader epoch map ---
+  // Derived from the log itself rather than a side file, so it is consistent
+  // with the data by construction. Built once on open, maintained on append.
+  //
+  // Epoch of the newest batch, or -1 for an empty log.
+  int32_t lastEpoch() const;
+  // The offset at which `epoch` ended: the start of the first epoch greater
+  // than it, or the log end offset if none exists. This is the question a
+  // rejoining follower asks its new leader.
+  int64_t endOffsetForEpoch(int32_t epoch) const;
+  std::vector<std::pair<int32_t, int64_t>> epochMap() const { return epochs_; }
   // Retention: delete whole non-active segments, oldest first.
   Err deleteSegmentsOlderThan(int64_t ms);
   Err deleteSegmentsBeyond(int64_t bytes);
@@ -50,8 +63,14 @@ class Log {
   void publish(Segments s);
   Err deleteFront(size_t count);
 
+  void noteEpoch(int32_t epoch, int64_t base);
+  Err buildEpochMap();
+
   const std::string dir_;
   const LogConfig cfg_;
+  // (epoch, first offset carrying it), ascending. Written only by the single
+  // writer thread, alongside leo_.
+  std::vector<std::pair<int32_t, int64_t>> epochs_;
   std::shared_ptr<const Segments> segs_;  // replaced wholesale; accessed via atomic_load/store
   std::atomic<int64_t> leo_{0}, start_{0};
 };

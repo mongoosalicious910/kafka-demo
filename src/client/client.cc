@@ -133,6 +133,9 @@ Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t 
   d.highWatermark = r.get<int64_t>();
   int32_t n = r.get<int32_t>();
   for (int32_t i = 0; i < n && !r.bad; ++i) d.isr.push_back(r.get<int32_t>());
+  d.truncating = r.get<int8_t>() != 0;
+  d.lastEpoch = r.get<int32_t>();
+  d.lastTruncatedTo = r.get<int64_t>();
   return r.bad ? Res<PartitionDesc>{Err::IO, {}} : Res<PartitionDesc>{Err::OK, std::move(d)};
 }
 

@@ -21,6 +21,9 @@ enum class Api : int16_t {
   // other; whichever responder claims to be controller returns the current
   // leadership map in its response, so there is no separate push path.
   Heartbeat = 6,
+  // A rejoining follower asks the leader where its last epoch ended. This is
+  // the ONLY correct basis for truncation; see CLAUDE.md.
+  OffsetForLeaderEpoch = 7,
 };
 
 // Wire error codes. Err (log layer) maps into this space; values are stable.
@@ -164,8 +167,10 @@ struct PartitionReport {
   std::string topic;
   int32_t index = 0;
   bool isLeader = false;
+  int32_t leaderId = 0;      // who this replica believes leads
   int32_t leaderEpoch = 0;
   int64_t logEndOffset = 0;
+  int32_t lastEpoch = -1;    // epoch of the newest batch actually on disk
   std::vector<int32_t> isr;  // meaningful only when isLeader
 };
 
@@ -183,6 +188,9 @@ struct PartitionDesc {
   bool isLeader = false;
   int64_t logStartOffset = 0, logEndOffset = 0, highWatermark = 0;
   std::vector<int32_t> isr;
+  bool truncating = false;      // follower has not yet validated against the leader
+  int32_t lastEpoch = -1;       // epoch of the newest batch in this replica's log
+  int64_t lastTruncatedTo = -1; // offset this replica last truncated to, -1 if never
 };
 
 }  // namespace ob

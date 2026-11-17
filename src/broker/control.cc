@@ -71,8 +71,10 @@ void ControlLink::sendHeartbeat(Peer& p) {
     body.putStr(r.topic);
     body.put<int32_t>(r.index);
     body.put<int8_t>(r.isLeader ? 1 : 0);
+    body.put<int32_t>(r.leaderId);
     body.put<int32_t>(r.leaderEpoch);
     body.put<int64_t>(r.logEndOffset);
+    body.put<int32_t>(r.lastEpoch);
     body.put<int32_t>(int32_t(r.isr.size()));
     for (int32_t i : r.isr) body.put<int32_t>(i);
   }
@@ -101,6 +103,7 @@ void ControlLink::consumeFrame(Peer& p, const uint8_t* body, size_t n) {
   bool isController = r.get<int8_t>() != 0;
   if (r.bad) return;
   broker_.notePeerAlive(responderId, nowMs());
+  broker_.observeControllerEpoch(ctrlEpoch);
   if (!isController) return;
 
   std::vector<LeaderAndIsr> v;

@@ -49,6 +49,10 @@ class BrokerTest : public ::testing::Test {
     ASSERT_EQ(server->listenOn(0), Err::OK);
     ASSERT_EQ(server->start(), Err::OK);
     port = server->port();
+    // Leadership is granted by the controller, not assumed at construction.
+    for (int i = 0; i < 2000 && !broker->partition(topic, 0)->isLeader(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_TRUE(broker->partition(topic, 0)->isLeader()) << "never took leadership";
   }
   void TearDown() override {
     server.reset();

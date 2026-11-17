@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 
 #include "log/record_batch.h"
 
@@ -23,7 +24,9 @@ void ReplicaFetcher::build() {
     if (p.fd >= 0) ::close(p.fd);
   peers_.clear();
   for (Partition* part : broker_.allPartitions()) {
-    if (part->isLeader()) continue;
+    // leaderId(), not isLeader(): a partition awaiting controller confirmation
+    // is not yet leader, but must not fetch from itself either.
+    if (part->leaderId() == broker_.id()) continue;
     int32_t leader = part->leaderId();
     auto it = std::find_if(peers_.begin(), peers_.end(),
                            [&](const Peer& p) { return p.brokerId == leader; });
@@ -82,17 +85,31 @@ void ReplicaFetcher::sendNext(Peer& p) {
   p.corrId++;
 
   Writer body;
-  body.put<int32_t>(broker_.id());  // replicaId: this is a follower fetch
-  body.put<int32_t>(broker_.config().replicaFetchWaitMs);
-  body.put<int32_t>(1);
-  body.putStr(topic);
-  body.put<int32_t>(idx);
-  body.put<int64_t>(part->log().logEndOffset());
-  body.put<int32_t>(broker_.config().replicaFetchMaxBytes);
+  Api api;
+  if (part->needsTruncation()) {
+    // Before appending anything, find out where this replica's last epoch
+    // ended according to the CURRENT leader. Truncating to our own
+    // high-water mark instead is the classic divergence bug (KIP-101).
+    api = Api::OffsetForLeaderEpoch;
+    body.putStr(topic);
+    body.put<int32_t>(idx);
+    body.put<int32_t>(part->log().lastEpoch());
+    p.curIsTruncate = true;
+  } else {
+    api = Api::Fetch;
+    body.put<int32_t>(broker_.id());  // replicaId: this is a follower fetch
+    body.put<int32_t>(broker_.config().replicaFetchWaitMs);
+    body.put<int32_t>(1);
+    body.putStr(topic);
+    body.put<int32_t>(idx);
+    body.put<int64_t>(part->log().logEndOffset());
+    body.put<int32_t>(broker_.config().replicaFetchMaxBytes);
+    p.curIsTruncate = false;
+  }
 
   Writer w;
   w.put<int32_t>(int32_t(8 + body.buf.size()));
-  w.put<int16_t>(int16_t(Api::Fetch));
+  w.put<int16_t>(int16_t(api));
   w.put<int16_t>(0);
   w.put<int32_t>(p.corrId);
   w.buf.insert(w.buf.end(), body.buf.begin(), body.buf.end());
@@ -104,16 +121,45 @@ void ReplicaFetcher::consumeFrame(Peer& p, const uint8_t* body, size_t n) {
   Reader r(body, n);
   (void)r.get<int32_t>();  // correlationId
   Code c = Code(r.get<int16_t>());
+  const bool wasTruncate = p.curIsTruncate;
+  p.inFlight = false;
+  p.curIsTruncate = false;
+
+  Partition* part = broker_.partition(p.curTopic, p.curPart);
+
+  if (wasTruncate) {
+    int64_t endOffset = r.get<int64_t>();
+    if (r.bad) return drop(p, 200);
+    if (!part) return;
+    if (c != Code::None) return;  // leader moved again; retry next tick
+    int64_t before = part->log().logEndOffset();
+    if (endOffset < before) {
+      if (part->log().truncateTo(endOffset) != Err::OK) return;
+      part->noteTruncation(endOffset);
+      ++truncations_;
+      std::fprintf(stderr,
+                   "[broker %d] TRUNCATE %s-%d: %lld -> %lld (discarded %lld "
+                   "uncommitted records past the end of epoch %d)\n",
+                   broker_.id(), p.curTopic.c_str(), p.curPart, (long long)before,
+                   (long long)endOffset, (long long)(before - endOffset),
+                   part->log().lastEpoch());
+    }
+    part->clearTruncation();
+    return;
+  }
+
   int64_t hw = r.get<int64_t>();
   (void)r.get<int64_t>();  // logStartOffset
   auto [data, len] = r.getBytes();
-  p.inFlight = false;
   if (r.bad) return drop(p, 200);
-
-  Partition* part = broker_.partition(p.curTopic, p.curPart);
   if (!part) return;
-  if (c == Code::NotLeaderOrFollower) return;  // milestone 4 refreshes leadership
-  if (c == Code::OffsetOutOfRange) return;     // milestone 5 truncates here
+  if (c == Code::NotLeaderOrFollower) return;  // the controller will re-point us
+  if (c == Code::OffsetOutOfRange) {
+    // Either we ran off the back of the leader's log, or we are ahead of it.
+    // Both are answered by re-validating against the leader's epoch map.
+    part->requireTruncation();
+    return;
+  }
   if (c != Code::None) return;
 
   size_t pos = 0;

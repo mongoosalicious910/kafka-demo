@@ -45,7 +45,11 @@ class Partition {
   int64_t highWatermark() const { return hw_; }
   int32_t leaderEpoch() const { return leaderEpoch_; }
   int32_t leaderId() const { return leaderId_; }
-  bool isLeader() const { return leaderId_ == selfId_; }
+  // Leadership must be CONFIRMED by the controller. A restarting broker that
+  // resumed its persisted leadership on its own would briefly be a second
+  // leader alongside whoever replaced it.
+  bool isLeader() const { return leaderId_ == selfId_ && confirmed_; }
+  bool confirmed() const { return confirmed_; }
   const std::vector<int32_t>& replicas() const { return replicas_; }
 
   // --- leadership transitions (driven by the controller) ---
@@ -66,6 +70,17 @@ class Partition {
 
   // --- follower side ---
   void setHighWatermarkFromLeader(int64_t hw);
+  // A follower must establish where its history diverged from the leader
+  // before it may append anything.
+  bool needsTruncation() const { return needsTruncation_; }
+  // Where this replica last truncated to, or -1 if it never has. Exposed so a
+  // test can assert the TARGET, not merely that the logs eventually converge:
+  // truncating to the wrong place still converges, it just silently discards
+  // or keeps the wrong records.
+  int64_t lastTruncatedTo() const { return lastTruncatedTo_; }
+  void noteTruncation(int64_t offset) { lastTruncatedTo_ = offset; }
+  void requireTruncation() { needsTruncation_ = true; }
+  void clearTruncation() { needsTruncation_ = false; }
 
  private:
   struct Follower {
@@ -79,6 +94,9 @@ class Partition {
   std::vector<int32_t> replicas_;
   std::map<int32_t, Follower> followers_;  // leader side only
   int64_t hw_ = 0;
+  bool needsTruncation_ = false;
+  bool confirmed_ = false;
+  int64_t lastTruncatedTo_ = -1;
 };
 
 struct Deferred {
@@ -123,6 +141,10 @@ class Broker {
   std::vector<PartitionReport> selfReport();
   // A peer answered our heartbeat, so it is alive.
   void notePeerAlive(int32_t brokerId, int64_t now);
+  // Every heartbeat response carries the responder's controller epoch, even
+  // from a non-controller. Adopting the highest seen stops a broker that has
+  // just restarted from issuing commands under a stale epoch.
+  void observeControllerEpoch(int32_t e) { controllerEpoch_ = std::max(controllerEpoch_, e); }
   // Leadership decided by a controller. Ignored if its epoch is stale.
   bool applyLeadership(const std::vector<LeaderAndIsr>& v, int32_t ctrlEpoch);
   const std::map<std::pair<std::string, int32_t>, LeaderAndIsr>& leadership() const {
@@ -168,6 +190,7 @@ class Broker {
   std::vector<uint8_t> doMetadata(Reader& r);
   std::vector<uint8_t> doListOffsets(Reader& r);
   std::vector<uint8_t> doDescribe(Reader& r);
+  std::vector<uint8_t> doOffsetForLeaderEpoch(Reader& r);
   std::optional<std::vector<uint8_t>> tryFetch(const FetchReq& req, bool force);
   static std::vector<uint8_t> produceResp(Code c, int64_t baseOffset);
 
