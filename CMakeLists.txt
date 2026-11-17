@@ -40,6 +40,11 @@ target_link_libraries(orderbus_core Threads::Threads)
 add_executable(orderbus-broker src/broker/main.cc)
 target_link_libraries(orderbus-broker orderbus_core)
 
+# Drives a real 3-broker cluster and serves a live view of it.
+add_executable(orderbus-demo src/demo/demo_main.cc)
+target_link_libraries(orderbus-demo orderbus_core)
+add_dependencies(orderbus-demo orderbus-broker)
+
 add_executable(log_test tests/log_test.cc)
 target_link_libraries(log_test orderbus_log GTest::gtest_main)
 gtest_discover_tests(log_test)

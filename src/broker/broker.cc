@@ -417,6 +417,12 @@ std::vector<uint8_t> Broker::doDescribe(Reader& r) {
   w.put<int8_t>(part->needsTruncation() ? 1 : 0);
   w.put<int32_t>(part->log().lastEpoch());
   w.put<int64_t>(part->lastTruncatedTo());
+  auto em = part->log().epochMap();
+  w.put<int32_t>(int32_t(em.size()));
+  for (auto& [e, start] : em) {
+    w.put<int32_t>(e);
+    w.put<int64_t>(start);
+  }
   return w.buf;
 }
 

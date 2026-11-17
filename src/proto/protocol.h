@@ -201,6 +201,16 @@ struct PartitionDesc {
   bool truncating = false;      // follower has not yet validated against the leader
   int32_t lastEpoch = -1;       // epoch of the newest batch in this replica's log
   int64_t lastTruncatedTo = -1; // offset this replica last truncated to, -1 if never
+  // (epoch, first offset carrying it). Lets a viewer colour any offset by the
+  // leadership that wrote it, which is what makes divergence visible.
+  std::vector<std::pair<int32_t, int64_t>> epochs;
+  // Epoch in effect at `offset`, or -1 if this replica has no such record.
+  int32_t epochAt(int64_t offset) const {
+    int32_t e = -1;
+    for (auto& [ep, start] : epochs)
+      if (offset >= start) e = ep;
+    return offset < logEndOffset ? e : -1;
+  }
 };
 
 }  // namespace ob

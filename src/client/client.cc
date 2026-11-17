@@ -116,11 +116,12 @@ Res<std::vector<uint8_t>> Conn::call(Api api, const std::vector<uint8_t>& body, 
   }
 }
 
-Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t partition) {
+Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t partition,
+                                     int32_t timeoutMs) {
   Writer w;
   w.putStr(topic);
   w.put<int32_t>(partition);
-  auto res = c.call(Api::DescribePartition, w.buf, 5000);
+  auto res = c.call(Api::DescribePartition, w.buf, timeoutMs);
   if (res.err != Err::OK) return {res.err, {}};
   Reader r(res.value.data(), res.value.size());
   if (Code(r.get<int16_t>()) != Code::None) return {Err::IO, {}};
@@ -137,14 +138,20 @@ Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t 
   d.truncating = r.get<int8_t>() != 0;
   d.lastEpoch = r.get<int32_t>();
   d.lastTruncatedTo = r.get<int64_t>();
+  int32_t ne = r.get<int32_t>();
+  for (int32_t i = 0; i < ne && !r.bad; ++i) {
+    int32_t e = r.get<int32_t>();
+    d.epochs.push_back({e, r.get<int64_t>()});
+  }
   return r.bad ? Res<PartitionDesc>{Err::IO, {}} : Res<PartitionDesc>{Err::OK, std::move(d)};
 }
 
 Res<PartitionDesc> describePartition(const std::string& host, int32_t port,
-                                     const std::string& topic, int32_t partition) {
+                                     const std::string& topic, int32_t partition,
+                                     int32_t timeoutMs) {
   Conn c;
   if (Err e = c.connect(host, port); e != Err::OK) return {e, {}};
-  return describePartition(c, topic, partition);
+  return describePartition(c, topic, partition, timeoutMs);
 }
 
 // ---- Producer -------------------------------------------------------------

@@ -34,9 +34,11 @@ class Conn {
 };
 
 // Queries one broker about one partition replica. Read-only.
-Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t partition);
+Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t partition,
+                                     int32_t timeoutMs = 5000);
 Res<PartitionDesc> describePartition(const std::string& host, int32_t port,
-                                     const std::string& topic, int32_t partition);
+                                     const std::string& topic, int32_t partition,
+                                     int32_t timeoutMs = 5000);
 
 struct RecordMeta {
   std::string topic;
