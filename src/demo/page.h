@@ -12,7 +12,7 @@ inline const char* kDemoPage = R"PAGE(<!doctype html>
   --bg:#0E1417; --panel:#141C20; --edge:#223037; --ink:#E8EDEB; --dim:#7D9196;
   --safe:#2FA98F; --safe-dk:#1A6354; --wait:#D9A33C; --wait-dk:#5E4517;
   --doom:#D95940; --doom-dk:#64261B;
-  --bw:30px; --gap:5px;
+  --bw:26px; --gap:5px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--ink);font-family:ui-sans-serif,system-ui,-apple-system,
@@ -56,14 +56,13 @@ main{flex:1;display:grid;grid-template-columns:minmax(0,1.5fr) minmax(300px,.85f
 .tag .st.lead{color:var(--safe)}.tag .st.gone{color:var(--doom)}
 .track{display:flex;gap:var(--gap);height:34px}
 .blk{width:var(--bw);border-radius:4px;flex:0 0 auto;background:var(--wait-dk);
-  border:2px solid var(--wait);animation:pop .3s cubic-bezier(.2,1.3,.5,1);
-  transition:background .4s,border-color .4s,opacity .25s,transform .25s}
+  border:2px solid var(--wait);
+  transition:background .35s ease,border-color .35s ease,opacity .35s ease}
+.blk.none{background:transparent;border-color:var(--edge);opacity:.25}
 .blk.safe{background:var(--safe-dk);border-color:var(--safe)}
 .blk.doom{background:var(--doom-dk);border-color:var(--doom);animation:throb 1s ease-in-out infinite}
-.blk.bye{opacity:0;transform:scale(.3)}
-@keyframes pop{from{transform:scale(.4);opacity:0}to{transform:scale(1);opacity:1}}
-@keyframes throb{50%{opacity:.4}}
-@media (prefers-reduced-motion:reduce){.blk,.blk.doom{animation:none}}
+@keyframes throb{50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){.blk.doom{animation:none}}
 .key{display:flex;gap:16px;flex-wrap:wrap;font-size:11.5px;color:var(--dim)}
 .key i{width:11px;height:11px;border-radius:3px;display:inline-block;vertical-align:-1px;
   margin-right:5px;border:2px solid}
@@ -152,13 +151,16 @@ footer{border-top:1px solid var(--edge);padding:11px 24px;display:grid;
 <footer id="reqs"></footer>
 
 <script>
-const BW=30, GAP=5;
+const BW=26, GAP=5, SLOTS=24;
 const rowEls=new Map();
 const readerRow=document.createElement('div');
 readerRow.className='rrow';
 readerRow.innerHTML='<div class="lbl">reading</div><div class="rtrack"></div>';
 function go(c){ fetch('/do/'+c).catch(()=>{}); }
 const $=id=>document.getElementById(id);
+// Assigning textContent replaces the text node even when nothing changed,
+// which is pointless DOM churn on a view that repaints five times a second.
+function setText(el,v){ if(el.textContent!==v) el.textContent=v; }
 
 function ensureRow(m){
   let r=rowEls.get(m.id); if(r) return r;
@@ -171,51 +173,56 @@ function ensureRow(m){
 }
 
 function render(s){
-  $('rate').textContent=s.rate;
-  $('up').textContent=3-s.deadCount;
+  setText($('rate'),String(s.rate));
+  setText($('up'),String(3-s.deadCount));
   $('upchip').className='chip'+(s.deadCount?' hot':'');
-  $('stall').textContent=s.stalled?'senders waiting':'flowing';
+  setText($('stall'),s.stalled?'senders waiting':'flowing');
   $('stall').className='chip'+(s.stalled?' warn':'');
-  $('modechip').textContent=s.unsafe?'UNSAFE: confirmed by one machine':'confirmed = on all copies';
+  setText($('modechip'),s.unsafe?'UNSAFE: confirmed by one machine':'confirmed = on all copies');
   $('modechip').className='chip'+(s.unsafe?' hot':'');
   $('unsafebtn').classList.toggle('on',s.unsafe);
-  $('confirmed').textContent=s.confirmed.toLocaleString();
-  $('verified').textContent=s.verified.toLocaleString();
-  $('dup').textContent=s.dup.toLocaleString();
-  $('lost').textContent=s.lost.toLocaleString();
+  setText($('confirmed'),s.confirmed.toLocaleString());
+  setText($('verified'),s.verified.toLocaleString());
+  setText($('dup'),s.dup.toLocaleString());
+  setText($('lost'),s.lost.toLocaleString());
   $('lostbox').classList.toggle('bad',s.lost>0);
 
   for(const m of s.machines){
     const r=ensureRow(m);
-    r.nm.textContent=m.name;
+    setText(r.nm,m.name);
     const far = m.behind>0 ? ' \u00b7 '+m.behind.toLocaleString()+' behind' : '';
-    r.st.textContent = m.offline ? 'offline'
-                     : m.frozen ? 'frozen'+far
-                     : (m.leader?'taking orders':'copy'+far);
+    setText(r.st, m.offline ? 'offline'
+               : m.frozen ? 'frozen'+far
+               : (m.leader?'taking orders':'copy'+far));
     r.st.className='st'+(m.offline?' gone':(m.leader?' lead':''));
     r.row.classList.toggle('off',!!m.offline);
     r.row.classList.toggle('frozen',!!m.frozen);
-    const want=new Set();
-    m.blocks.forEach((b,i)=>{
-      const off=s.from+i; want.add(off);
-      let e=r.blocks.get(off);
-      if(!e){e=document.createElement('div');e.className='blk';r.track.appendChild(e);r.blocks.set(off,e);}
-      e.className='blk'+(b===2?' doom':b===1?' safe':'');
-    });
-    for(const [off,e] of [...r.blocks]){
-      if(want.has(off))continue;
-      r.blocks.delete(off); e.classList.add('bye'); setTimeout(()=>e.remove(),260);
+    // Fixed slots, recoloured in place. Keying cells by record offset meant
+    // the whole window was deleted and rebuilt dozens of times a second under
+    // real load, which read as violent blinking.
+    if(r.track.children.length!==SLOTS){
+      r.track.innerHTML='';
+      for(let i=0;i<SLOTS;i++){const e=document.createElement('div');e.className='blk none';r.track.appendChild(e);}
+    }
+    for(let i=0;i<SLOTS;i++){
+      const b=m.blocks[i];
+      const cls = b===undefined ? ' none' : b===2 ? ' doom' : b===1 ? ' safe' : '';
+      const e=r.track.children[i];
+      const next='blk'+cls;
+      if(e.className!==next) e.className=next;   // touch the DOM only on change
     }
   }
-  $('rows').appendChild(readerRow);
+  // appendChild on a node already in the tree MOVES it: a remove plus an add
+  // on every frame. Only place it once.
+  if(readerRow.parentNode!==$('rows') || readerRow.nextSibling) $('rows').appendChild(readerRow);
   const rt=readerRow.querySelector('.rtrack'), placed=[];
   [['market ops',s.readerA],['compliance',s.readerB]].forEach(([nm,at],i)=>{
     let e=rt.children[i];
     if(!e){e=document.createElement('div');e.className='rdr';
            e.innerHTML='<div class="pin">&#9650;</div><div class="who"></div>';rt.appendChild(e);}
     const behind=s.from-at;
-    e.querySelector('.who').textContent = behind>0
-      ? nm+' \u2190 '+behind.toLocaleString()+' behind' : nm;
+    setText(e.querySelector('.who'), behind>0
+      ? nm+' \u2190 '+behind.toLocaleString()+' behind' : nm);
     const vis=Math.max(0,Math.min(at-s.from,23));
     const x=vis*(BW+GAP)+BW/2;
     const clash=placed.some(px=>Math.abs(px-x)<150);
@@ -223,10 +230,22 @@ function render(s){
     placed.push(x);
   });
 
-  $('feed').innerHTML=s.events.map(e=>'<div class="ev">'+e+'</div>').join('');
-  $('reqs').innerHTML=s.reqs.map(r=>
-    '<div class="req'+(r.ok?' ok':'')+'"><span class="bx">&#10003;</span>'+
-    '<span><div class="t">'+r.t+'</div><div class="e">'+r.ev+'</div></span></div>').join('');
+  const fh=s.events.map(e=>'<div class="ev">'+e+'</div>').join('');
+  if($('feed').dataset.h!==fh){$('feed').innerHTML=fh;$('feed').dataset.h=fh;}
+  // Built once, then updated in place: the evidence carries a live counter, so
+  // rebuilding the markup would recreate these five elements on every frame.
+  const rq=$('reqs');
+  if(rq.children.length!==s.reqs.length){
+    rq.innerHTML=s.reqs.map(()=>
+      '<div class="req"><span class="bx">&#10003;</span>'+
+      '<span><div class="t"></div><div class="e"></div></span></div>').join('');
+  }
+  s.reqs.forEach((r,i)=>{
+    const el=rq.children[i];
+    el.classList.toggle('ok',!!r.ok);
+    setText(el.querySelector('.t'),r.t);
+    setText(el.querySelector('.e'),r.ev);
+  });
 }
 
 async function tick(){

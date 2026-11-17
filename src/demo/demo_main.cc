@@ -205,7 +205,7 @@ void loadThread(Bootstrap boot) {
     // Tuned so readers keep up: one broker thread is serving produce, two
     // follower fetches and three consumers, and a rate they cannot match
     // just pins every reader off the left of the view.
-    const int batch = S.burst.load() ? 25 : 8;
+    const int batch = S.burst.load() ? 12 : 4;
     std::vector<RecordMeta> got;
     std::vector<std::string> vals;
     for (int i = 0; i < batch; ++i) {
@@ -235,7 +235,7 @@ void loadThread(Bootstrap boot) {
       inWindow = 0;
       windowStart = now;
     }
-    std::this_thread::sleep_for(milliseconds(S.burst.load() ? 20 : 45));
+    std::this_thread::sleep_for(milliseconds(S.burst.load() ? 40 : 60));
   }
 }
 
