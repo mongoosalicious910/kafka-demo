@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -68,6 +69,22 @@ class Partition {
   std::vector<int32_t> isr() const;
   int32_t isrSize() const;
 
+  // --- idempotent producers (leader side) ---
+  // Result of checking a batch against this producer's recent history.
+  struct DedupeResult {
+    Code code = Code::None;
+    bool duplicate = false;
+    int64_t cachedBaseOffset = -1;
+  };
+  DedupeResult checkProducer(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count) const;
+  void recordProduce(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count,
+                     int64_t baseOffset);
+  // Rebuilds dedupe state by reading producer ids and sequence numbers back
+  // out of the log's batch headers. This is what makes idempotence survive a
+  // failover: the state lives in the replicated data, not beside it.
+  void rebuildProducerState();
+  size_t trackedProducers() const { return producers_.size(); }
+
   // --- follower side ---
   void setHighWatermarkFromLeader(int64_t hw);
   // A follower must establish where its history diverged from the leader
@@ -88,6 +105,16 @@ class Partition {
     int64_t lastCaughtUpMs = 0;
     bool inSync = true;  // Kafka starts every replica in the ISR
   };
+  struct ProducerState {
+    int16_t epoch = -1;
+    int32_t lastSeq = -1;
+    struct Entry {
+      int32_t baseSeq, lastSeq;
+      int64_t baseOffset;
+    };
+    std::deque<Entry> recent;  // bounded; see kRecentBatches
+  };
+  static constexpr size_t kRecentBatches = 5;
   std::unique_ptr<Log> log_;
   std::string topic_;
   int32_t index_ = 0, selfId_ = 0, leaderId_ = 0, leaderEpoch_ = 0;
@@ -97,6 +124,7 @@ class Partition {
   bool needsTruncation_ = false;
   bool confirmed_ = false;
   int64_t lastTruncatedTo_ = -1;
+  std::map<int64_t, ProducerState> producers_;
 };
 
 struct Deferred {
@@ -191,6 +219,9 @@ class Broker {
   std::vector<uint8_t> doListOffsets(Reader& r);
   std::vector<uint8_t> doDescribe(Reader& r);
   std::vector<uint8_t> doOffsetForLeaderEpoch(Reader& r);
+  std::vector<uint8_t> doInitProducerId(Reader& r);
+  std::vector<uint8_t> doFaultInject(Reader& r);
+  int64_t allocateProducerId();
   std::optional<std::vector<uint8_t>> tryFetch(const FetchReq& req, bool force);
   static std::vector<uint8_t> produceResp(Code c, int64_t baseOffset);
 
@@ -211,6 +242,8 @@ class Broker {
   int64_t startedMs_ = 0;
   std::map<int32_t, PeerState> peers_;
   std::map<std::pair<std::string, int32_t>, LeaderAndIsr> leadership_;
+  int64_t nextProducerSeq_ = 0;
+  int32_t dropProduceResponses_ = 0;
 };
 
 }  // namespace ob

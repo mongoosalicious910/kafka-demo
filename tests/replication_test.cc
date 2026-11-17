@@ -56,6 +56,7 @@ TEST_F(Cluster, AcksAllWaitsForEveryReplica) {
 // 2. A stalled follower leaves the ISR; writes continue. It rejoins on resume.
 TEST_F(Cluster, StalledFollowerLeavesIsrThenRejoins) {
   launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/700);
+  ASSERT_TRUE(waitFor([&] { return currentLeader() == 1; }, 10000));
   Producer prod("127.0.0.1", leaderPort());
   ASSERT_EQ(prod.connect(), Err::OK);
   ASSERT_EQ(prod.send("orders", std::nullopt, "warm"), Err::OK);
@@ -90,6 +91,7 @@ TEST_F(Cluster, StalledFollowerLeavesIsrThenRejoins) {
 // 3. Below min.insync.replicas, the leader refuses writes but still serves reads.
 TEST_F(Cluster, BelowMinIsrRefusesWritesButStillServesReads) {
   launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/700);
+  ASSERT_TRUE(waitFor([&] { return currentLeader() == 1; }, 10000));
   ProducerConfig pc;
   pc.deliveryTimeoutMs = 2000;  // asserting a failure; fail fast
   Producer prod("127.0.0.1", leaderPort(), pc);

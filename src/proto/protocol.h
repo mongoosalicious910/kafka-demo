@@ -24,7 +24,14 @@ enum class Api : int16_t {
   // A rejoining follower asks the leader where its last epoch ended. This is
   // the ONLY correct basis for truncation; see CLAUDE.md.
   OffsetForLeaderEpoch = 7,
+  // A producer asks for the identity it stamps into every batch header.
+  InitProducerId = 8,
+  // Test-only: make the broker drop produce responses, so a client sees a
+  // lost ack without the record actually failing.
+  FaultInject = 9,
 };
+
+enum class Fault : int32_t { DropProduceResponse = 0 };
 
 // Wire error codes. Err (log layer) maps into this space; values are stable.
 enum class Code : int16_t {
@@ -41,6 +48,9 @@ enum class Code : int16_t {
   NotLeaderOrFollower = 10,
   StaleBrokerEpoch = 11,
   NotController = 12,
+  OutOfOrderSequence = 13,
+  InvalidProducerEpoch = 14,
+  UnknownProducerId = 15,
 };
 Code codeOf(Err e);
 const char* codeName(Code c);

@@ -53,6 +53,9 @@ struct ProducerConfig {
   // changes before giving up.
   int32_t deliveryTimeoutMs = 20000;
   int32_t retryBackoffMs = 50;
+  // On by default, as in Kafka since 3.0. Requires at most one request in
+  // flight per partition, which this producer already enforces.
+  bool enableIdempotence = true;
 };
 
 using Bootstrap = std::vector<std::pair<std::string, int32_t>>;
@@ -65,6 +68,9 @@ class Producer {
   Err connect();
   Err refreshMetadata();
   int32_t leaderOf(const std::string& topic, int32_t partition);
+  int64_t producerId() const { return pid_; }
+  // Asks the cluster for a producer id. Called automatically by connect().
+  Err initProducerId();
   int32_t partitionCount(const std::string& topic);
 
   // Buffers the record. Flushes automatically once the batch is full.
@@ -95,6 +101,11 @@ class Producer {
   std::map<std::pair<std::string, int32_t>, int32_t> leaders_;        // partition -> broker id
   std::map<std::pair<std::string, int32_t>, Batch> accum_;
   std::map<std::string, int32_t> sticky_;                  // topic -> current partition
+  int64_t pid_ = -1;
+  int16_t pepoch_ = -1;
+  // Next sequence number per partition. A RETRY reuses the sequence it was
+  // already given; only a successful batch advances this.
+  std::map<std::pair<std::string, int32_t>, int32_t> nextSeq_;
 };
 
 struct ConsumerRecord {

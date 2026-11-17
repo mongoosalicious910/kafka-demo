@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -175,7 +176,25 @@ Conn* Producer::anyConn() {
   return nullptr;
 }
 
-Err Producer::connect() { return refreshMetadata(); }
+Err Producer::connect() {
+  if (Err e = refreshMetadata(); e != Err::OK) return e;
+  if (cfg_.enableIdempotence) return initProducerId();
+  return Err::OK;
+}
+
+Err Producer::initProducerId() {
+  Conn* c = anyConn();
+  if (!c) return Err::IO;
+  Writer w;
+  auto res = c->call(Api::InitProducerId, w.buf, cfg_.timeoutMs);
+  if (res.err != Err::OK) return res.err;
+  Reader r(res.value.data(), res.value.size());
+  if (Code(r.get<int16_t>()) != Code::None) return Err::IO;
+  pid_ = r.get<int64_t>();
+  pepoch_ = r.get<int16_t>();
+  nextSeq_.clear();
+  return r.bad ? Err::IO : Err::OK;
+}
 
 Err Producer::refreshMetadata() {
   Conn* c = anyConn();
@@ -257,41 +276,70 @@ Err Producer::sendBatch(const std::string& topic, int32_t partition, Batch& b,
   if (b.records.empty()) return Err::OK;
   RecordBatch rb;
   rb.records = std::move(b.records);
-  size_t n = rb.records.size();
-  auto bytes = encode(rb);
+  const size_t n = rb.records.size();
   b = Batch{};
   if (auto it = sticky_.find(topic); it != sticky_.end() && it->second == partition) {
     int32_t np = partitionCount(topic);
     if (np > 0) it->second = (partition + 1) % np;
   }
 
-  Writer w;
-  w.put<int16_t>(cfg_.acks);
-  w.put<int32_t>(cfg_.timeoutMs);
-  w.putStr(topic);
-  w.put<int32_t>(partition);
-  w.putBytes(bytes.data(), bytes.size());
-
-  // Retry across leader changes until the delivery deadline. The batch bytes
-  // are identical on every attempt, which is what milestone 6 needs for
-  // idempotent dedupe to recognise a retry.
+  const auto key = std::make_pair(topic, partition);
   const int64_t deadline = nowMs() + cfg_.deliveryTimeoutMs;
+
+  // The batch is re-encoded each attempt. A plain retry re-stamps the SAME
+  // producer id and sequence, so the bytes are identical and the broker
+  // recognises it; only an identity reset changes them.
   for (;;) {
+    const int32_t seq = cfg_.enableIdempotence ? nextSeq_[key] : -1;
+    if (cfg_.enableIdempotence) {
+      rb.producerId = pid_;
+      rb.producerEpoch = pepoch_;
+      rb.baseSequence = seq;
+    }
+    auto bytes = encode(rb);
+    Writer w;
+    w.put<int16_t>(cfg_.acks);
+    w.put<int32_t>(cfg_.timeoutMs);
+    w.putStr(topic);
+    w.put<int32_t>(partition);
+    w.putBytes(bytes.data(), bytes.size());
+
     int32_t leaderId = leaderOf(topic, partition);
     Conn* c = leaderId ? connFor(leaderId) : nullptr;
     if (c) {
-      auto res = c->call(Api::Produce, w.buf, cfg_.timeoutMs);
+      // Never block past the delivery deadline: a request timeout longer than
+      // the delivery timeout makes the delivery timeout unenforceable, and a
+      // lost response would then never be retried at all.
+      int32_t wait = int32_t(std::min<int64_t>(cfg_.timeoutMs, deadline - nowMs()));
+      if (wait <= 0) return Err::IO;
+      auto res = c->call(Api::Produce, w.buf, wait);
       if (res.err == Err::OK) {
         Reader r(res.value.data(), res.value.size());
         Code code = Code(r.get<int16_t>());
         int64_t base = r.get<int64_t>();
         if (!r.bad) {
           if (code == Code::None) {
+            // Only a successful batch advances the sequence. A batch still
+            // being retried must keep the number it already has.
+            if (cfg_.enableIdempotence) nextSeq_[key] = seq + int32_t(n);
             if (out)
               for (size_t i = 0; i < n; ++i) out->push_back({topic, partition, base + int64_t(i)});
             return Err::OK;
           }
           if (code == Code::BatchTooLarge) return Err::BATCH_TOO_LARGE;
+          if (code == Code::UnknownProducerId || code == Code::InvalidProducerEpoch ||
+              code == Code::OutOfOrderSequence) {
+            // Our sequence no longer lines up with what the leader knows --
+            // typically because uncommitted records were discarded by a
+            // failover. Take a fresh identity and start a new sequence.
+            // Deduplication of THIS batch is given up, as in Kafka.
+            if (nowMs() >= deadline) return Err::IO;
+            if (initProducerId() != Err::OK) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.retryBackoffMs));
+              refreshMetadata();
+            }
+            continue;
+          }
           // NotLeader / NotEnoughReplicas are transient: refresh and retry.
           if (code != Code::NotLeaderOrFollower && code != Code::NotEnoughReplicas)
             return Err::IO;

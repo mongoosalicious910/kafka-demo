@@ -126,6 +126,10 @@ Err Broker::openPartitions() {
     std::ofstream out(dir_ + "/broker.epoch", std::ios::trunc);
     out << brokerEpoch_ << "\n";
   }
+  {
+    std::ifstream in(dir_ + "/producer.id");
+    if (in) in >> nextProducerSeq_;
+  }
   seedLeadershipFromConfig();
   if (Err e = loadPersisted(); e != Err::OK) return e;
   // Adopt follower roles immediately, but never self-promote on startup.
@@ -159,6 +163,8 @@ std::optional<std::vector<uint8_t>> Broker::onRequest(int connId, Api api, int32
     case Api::DescribePartition: return doDescribe(r);
     case Api::Heartbeat: return doHeartbeat(r);
     case Api::OffsetForLeaderEpoch: return doOffsetForLeaderEpoch(r);
+    case Api::InitProducerId: return doInitProducerId(r);
+    case Api::FaultInject: return doFaultInject(r);
     case Api::CreateTopic: {
       // Topics come from the static cluster config in milestone 3.
       Writer w;
@@ -194,13 +200,35 @@ std::optional<std::vector<uint8_t>> Broker::doProduce(int connId, int32_t corrId
   if (acks == -1 && part->isrSize() < cfg_.minInsyncReplicas)
     return produceResp(Code::NotEnoughReplicas, -1);
 
+  // Idempotence: recognise a retry of a batch we already wrote.
+  int64_t pid = load<int64_t>(p + hdr::kProducerId);
+  int16_t pepoch = load<int16_t>(p + hdr::kProducerEpoch);
+  int32_t bseq = load<int32_t>(p + hdr::kBaseSequence);
+  int32_t cnt = load<int32_t>(p + hdr::kRecordCount);
+  auto dd = part->checkProducer(pid, pepoch, bseq, cnt);
+  if (dd.code != Code::None) return produceResp(dd.code, -1);
+  if (dd.duplicate) {
+    // Append NOTHING and answer with the offset the original batch got.
+    if (dropProduceResponses_ > 0) {
+      --dropProduceResponses_;
+      return std::nullopt;
+    }
+    return produceResp(Code::None, dd.cachedBaseOffset);
+  }
+
   std::vector<uint8_t> batch(p, p + n);
   auto res = part->log().append(batch, part->leaderEpoch());
   if (res.err != Err::OK) return produceResp(codeOf(res.err), -1);
   int64_t base = res.value;
   int64_t last = part->log().logEndOffset() - 1;
+  part->recordProduce(pid, pepoch, bseq, cnt, base);
   part->recomputeHighWatermark();
 
+  // Fault injection: the write really happened; only the reply is lost.
+  if (dropProduceResponses_ > 0) {
+    --dropProduceResponses_;
+    return std::nullopt;
+  }
   if (acks == 0) return std::nullopt;                      // no response at all
   if (acks != -1) return produceResp(Code::None, base);    // leader append is enough
   if (part->highWatermark() > last) return produceResp(Code::None, base);
@@ -459,6 +487,9 @@ bool Partition::becomeLeader(int32_t epoch, const std::vector<int32_t>& isr) {
   // claim more than it actually holds.
   hw_ = std::min(hw_, log_->logEndOffset());
   needsTruncation_ = false;
+  // Dedupe state is reconstructed from our own copy of the log, so a retry
+  // that lands on a NEW leader after a failover is still recognised.
+  rebuildProducerState();
   recomputeHighWatermark();
   return changed;
 }
@@ -794,6 +825,127 @@ std::vector<uint8_t> Broker::doHeartbeat(Reader& r) {
       for (int32_t i : l.isr) w.put<int32_t>(i);
     }
   }
+  return w.buf;
+}
+
+}  // namespace ob
+
+// ---- idempotent producers --------------------------------------------------
+
+namespace ob {
+
+Partition::DedupeResult Partition::checkProducer(int64_t pid, int16_t epoch, int32_t baseSeq,
+                                                 int32_t count) const {
+  DedupeResult out;
+  if (pid < 0) return out;  // producer is not idempotent; nothing to check
+  auto it = producers_.find(pid);
+  if (it == producers_.end()) {
+    // A producer we have never seen must start a fresh sequence.
+    if (baseSeq != 0) {
+      out.code = Code::UnknownProducerId;
+    }
+    return out;
+  }
+  const ProducerState& st = it->second;
+  if (epoch < st.epoch) {
+    out.code = Code::InvalidProducerEpoch;  // a zombie from an older incarnation
+    return out;
+  }
+  if (epoch > st.epoch) return out;  // new incarnation; its sequence restarts
+
+  const int32_t lastSeq = baseSeq + count - 1;
+  for (const auto& e : st.recent) {
+    if (e.baseSeq == baseSeq && e.lastSeq == lastSeq) {
+      // Exactly the batch we already wrote: a retry after a lost response.
+      out.duplicate = true;
+      out.cachedBaseOffset = e.baseOffset;
+      return out;
+    }
+  }
+  if (baseSeq == st.lastSeq + 1) return out;  // the expected next batch
+  if (baseSeq > st.lastSeq + 1) {
+    out.code = Code::OutOfOrderSequence;  // an earlier batch has not arrived
+    return out;
+  }
+  // Older than anything cached: treat as a duplicate we can no longer place.
+  out.code = Code::OutOfOrderSequence;
+  return out;
+}
+
+void Partition::recordProduce(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count,
+                              int64_t baseOffset) {
+  if (pid < 0) return;
+  ProducerState& st = producers_[pid];
+  if (epoch > st.epoch) {
+    st.epoch = epoch;
+    st.lastSeq = -1;
+    st.recent.clear();
+  }
+  st.lastSeq = baseSeq + count - 1;
+  st.recent.push_back({baseSeq, st.lastSeq, baseOffset});
+  // Bounded: only enough history to recognise a retry of anything that could
+  // still be in flight.
+  while (st.recent.size() > kRecentBatches) st.recent.pop_front();
+}
+
+void Partition::rebuildProducerState() {
+  producers_.clear();
+  const int64_t leo = log_->logEndOffset();
+  // Only the tail can contain a batch whose retry is still possible.
+  int64_t off = std::max(log_->logStartOffset(), leo - 10000);
+  while (off < leo) {
+    auto res = log_->read(off, 1 << 20);
+    if (res.err != Err::OK || res.value.empty()) break;
+    const auto& data = res.value;
+    size_t pos = 0;
+    int64_t advanced = off;
+    while (pos + hdr::kSize <= data.size()) {
+      int32_t len = load<int32_t>(data.data() + pos + hdr::kBatchLength);
+      size_t total = hdr::kLogOverhead + size_t(len);
+      if (pos + total > data.size()) break;
+      const uint8_t* b = data.data() + pos;
+      int64_t base = load<int64_t>(b + hdr::kBaseOffset);
+      int64_t pid = load<int64_t>(b + hdr::kProducerId);
+      int16_t pepoch = load<int16_t>(b + hdr::kProducerEpoch);
+      int32_t bseq = load<int32_t>(b + hdr::kBaseSequence);
+      int32_t cnt = load<int32_t>(b + hdr::kRecordCount);
+      if (pid >= 0 && bseq >= 0) recordProduce(pid, pepoch, bseq, cnt, base);
+      advanced = base + load<int32_t>(b + hdr::kLastOffsetDelta) + 1;
+      pos += total;
+    }
+    if (advanced <= off) break;
+    off = advanced;
+  }
+}
+
+int64_t Broker::allocateProducerId() {
+  // Globally unique without any coordination: the broker id is baked into the
+  // high bits, so two brokers can never hand out the same id.
+  int64_t local = ++nextProducerSeq_;
+  std::ofstream out(dir_ + "/producer.id", std::ios::trunc);
+  out << local << "\n";
+  return (int64_t(id_) << 40) | local;
+}
+
+std::vector<uint8_t> Broker::doInitProducerId(Reader& r) {
+  (void)r;
+  Writer w;
+  w.put<int16_t>(int16_t(Code::None));
+  w.put<int64_t>(allocateProducerId());
+  w.put<int16_t>(0);  // producer epoch; bumped only with a transactional id
+  return w.buf;
+}
+
+std::vector<uint8_t> Broker::doFaultInject(Reader& r) {
+  int32_t kind = r.get<int32_t>();
+  int32_t count = r.get<int32_t>();
+  Writer w;
+  if (r.bad || Fault(kind) != Fault::DropProduceResponse) {
+    w.put<int16_t>(int16_t(Code::InvalidRequest));
+    return w.buf;
+  }
+  dropProduceResponses_ = count;
+  w.put<int16_t>(int16_t(Code::None));
   return w.buf;
 }
 

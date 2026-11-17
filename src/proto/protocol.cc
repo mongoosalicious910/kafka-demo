@@ -29,6 +29,9 @@ const char* codeName(Code c) {
     case Code::NotLeaderOrFollower: return "NOT_LEADER_OR_FOLLOWER";
     case Code::StaleBrokerEpoch: return "STALE_BROKER_EPOCH";
     case Code::NotController: return "NOT_CONTROLLER";
+    case Code::OutOfOrderSequence: return "OUT_OF_ORDER_SEQUENCE_NUMBER";
+    case Code::InvalidProducerEpoch: return "INVALID_PRODUCER_EPOCH";
+    case Code::UnknownProducerId: return "UNKNOWN_PRODUCER_ID";
   }
   return "?";
 }
