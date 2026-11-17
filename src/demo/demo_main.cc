@@ -43,6 +43,8 @@ volatile sig_atomic_t g_childPids[8] = {0};
 std::atomic<bool> g_quit{false};
 std::atomic<int> g_cmd{0};  // see Cmd
 enum Cmd { None = 0, KillLeader, FreezeFollower, ThawAll, RestartDead, DropAck, Rewind, Unsafe };
+// 0 slow enough to watch one order at a time, 1 steady, 2 bursty load.
+std::atomic<int> g_speed{0};
 
 struct Shared {
   std::atomic<int64_t> sent{0}, confirmed{0}, dupStopped{0}, refused{0};
@@ -155,10 +157,15 @@ void handleConn(int fd) {
     type = "application/json";
   } else if (path.rfind("/do/", 0) == 0) {
     std::string c = path.substr(4);
-    int v = c == "kill" ? KillLeader : c == "freeze" ? FreezeFollower : c == "thaw" ? ThawAll
-            : c == "restart" ? RestartDead : c == "dropack" ? DropAck : c == "rewind" ? Rewind
-            : c == "unsafe" ? Unsafe : None;
-    if (v) g_cmd = v;
+    if (c.rfind("speed", 0) == 0 && c.size() == 6) {
+      int sp = c[5] - '0';
+      if (sp >= 0 && sp <= 2) g_speed = sp;
+    } else {
+      int v = c == "kill" ? KillLeader : c == "freeze" ? FreezeFollower : c == "thaw" ? ThawAll
+              : c == "restart" ? RestartDead : c == "dropack" ? DropAck : c == "rewind" ? Rewind
+              : c == "unsafe" ? Unsafe : None;
+      if (v) g_cmd = v;
+    }
     body = "{}";
     type = "application/json";
   } else {
@@ -202,10 +209,21 @@ void loadThread(Bootstrap boot) {
       S.note(wasUnsafe ? "operator switched to acks=1 (leader only)"
                        : "operator switched back to acks=all");
     }
-    // Tuned so readers keep up: one broker thread is serving produce, two
-    // follower fetches and three consumers, and a rate they cannot match
-    // just pins every reader off the left of the view.
-    const int batch = S.burst.load() ? 12 : 4;
+    // Slow is the point of the speed control: one order at a time, so you can
+    // actually watch a block appear and the copies catch up. Load is bursty,
+    // which is the workload the brief describes.
+    const int sp = g_speed.load();
+    if (sp == 2) {
+      // flip between a lull and a spike every few seconds
+      static auto flip = steady_clock::now();
+      if (steady_clock::now() - flip > seconds(3)) {
+        S.burst = !S.burst.load();
+        flip = steady_clock::now();
+      }
+    } else {
+      S.burst = false;
+    }
+    const int batch = sp == 0 ? 1 : sp == 1 ? 6 : (S.burst.load() ? 25 : 6);
     std::vector<RecordMeta> got;
     std::vector<std::string> vals;
     for (int i = 0; i < batch; ++i) {
@@ -229,13 +247,15 @@ void loadThread(Bootstrap boot) {
     }
     inWindow += int64_t(got.size());
     auto now = steady_clock::now();
-    if (now - windowStart >= milliseconds(500)) {
+    // A 500ms window rounds to zero in slow mode; average over longer.
+    if (now - windowStart >= milliseconds(2000)) {
       S.rateNow = inWindow * 1000 /
                   std::max<int64_t>(1, duration_cast<milliseconds>(now - windowStart).count());
       inWindow = 0;
       windowStart = now;
     }
-    std::this_thread::sleep_for(milliseconds(S.burst.load() ? 40 : 60));
+    const int nap = sp == 0 ? 150 : sp == 1 ? 80 : (S.burst.load() ? 20 : 60);
+    std::this_thread::sleep_for(milliseconds(nap));
   }
 }
 
@@ -318,7 +338,11 @@ int main(int argc, char** argv) {
   fs::remove_all(root, ec);
 
   Harness h(bin, root);
-  if (!h.launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/3000)) {
+  // replica.lag.time.max.ms: how long a stalled copy stays in the in-sync
+  // set before the leader gives up on it. Long enough here that freezing a
+  // machine visibly holds up confirmations -- which is the whole point of
+  // the setting -- before the cluster ejects it and flow resumes.
+  if (!h.launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/8000)) {
     std::fprintf(stderr, "demo: cluster did not start (is --broker=%s right?)\n", bin.c_str());
     return 1;
   }
@@ -539,6 +563,7 @@ int main(int argc, char** argv) {
     js += "\"readerB\":" + std::to_string(S.readerB.load()) + ",";
     js += "\"stalled\":" + std::string(S.stalled.load() ? "true" : "false") + ",";
     js += "\"unsafe\":" + std::string(S.unsafe.load() ? "true" : "false") + ",";
+    js += "\"speed\":" + std::to_string(g_speed.load()) + ",";
     js += "\"deadCount\":" + std::to_string([&] {
       int c = 0;
       for (auto& n : h.nodes)

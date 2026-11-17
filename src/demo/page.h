@@ -27,6 +27,12 @@ header{display:flex;align-items:center;gap:16px;padding:13px 24px;border-bottom:
 .chip.hot{border-color:var(--doom);color:var(--doom)}
 .chip.warn{border-color:var(--wait);color:var(--wait)}
 .spacer{margin-left:auto}
+.seg{display:flex;border:1px solid var(--edge);border-radius:999px;overflow:hidden}
+.seg button{font:inherit;font-size:12px;font-weight:600;padding:5px 14px;border:0;
+  border-left:1px solid var(--edge);background:transparent;color:var(--dim);cursor:pointer}
+.seg button:first-child{border-left:0}
+.seg button:hover{color:var(--ink)}
+.seg button[aria-pressed="true"]{background:var(--safe);color:#06110E}
 
 main{flex:1;display:grid;grid-template-columns:minmax(0,1.5fr) minmax(300px,.85fr);
   gap:0;min-height:0}
@@ -106,6 +112,9 @@ footer{border-top:1px solid var(--edge);padding:11px 24px;display:grid;
 
 <header>
   <div class="brand">ORDER<i>BUS</i></div>
+  <div class="seg" id="seg">
+    <button data-s="0">Slow</button><button data-s="1">Steady</button><button data-s="2">Load</button>
+  </div>
   <div class="chip"><b id="rate">0</b> orders/sec</div>
   <div class="chip" id="upchip"><b id="up">3</b>/3 machines up</div>
   <div class="chip" id="modechip">confirmed = on all copies</div>
@@ -157,6 +166,9 @@ const readerRow=document.createElement('div');
 readerRow.className='rrow';
 readerRow.innerHTML='<div class="lbl">reading</div><div class="rtrack"></div>';
 function go(c){ fetch('/do/'+c).catch(()=>{}); }
+document.getElementById('seg').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(b) go('speed'+b.dataset.s);
+});
 const $=id=>document.getElementById(id);
 // Assigning textContent replaces the text node even when nothing changed,
 // which is pointless DOM churn on a view that repaints five times a second.
@@ -174,6 +186,7 @@ function ensureRow(m){
 
 function render(s){
   setText($('rate'),String(s.rate));
+  [...$('seg').children].forEach(b=>b.setAttribute('aria-pressed', +b.dataset.s===s.speed));
   setText($('up'),String(3-s.deadCount));
   $('upchip').className='chip'+(s.deadCount?' hot':'');
   setText($('stall'),s.stalled?'senders waiting':'flowing');
