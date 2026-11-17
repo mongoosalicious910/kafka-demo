@@ -19,6 +19,8 @@ ReplicaFetcher::~ReplicaFetcher() {
 }
 
 void ReplicaFetcher::build() {
+  for (auto& p : peers_)
+    if (p.fd >= 0) ::close(p.fd);
   peers_.clear();
   for (Partition* part : broker_.allPartitions()) {
     if (part->isLeader()) continue;

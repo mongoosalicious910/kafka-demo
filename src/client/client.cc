@@ -7,6 +7,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <thread>
+
 #include "broker/broker.h"  // nowMs
 
 namespace ob {
@@ -142,29 +145,45 @@ Res<PartitionDesc> describePartition(const std::string& host, int32_t port,
 
 // ---- Producer -------------------------------------------------------------
 
-Err Producer::connect() {
-  if (Err e = conn_.connect(host_, port_); e != Err::OK) return e;
-  return refreshMetadata();
+Conn* Producer::connFor(int32_t brokerId) {
+  auto it = conns_.find(brokerId);
+  if (it != conns_.end() && it->second->ok()) return it->second.get();
+  auto ba = brokers_.find(brokerId);
+  if (ba == brokers_.end()) return nullptr;
+  auto c = std::make_unique<Conn>();
+  if (c->connect(ba->second.first, ba->second.second) != Err::OK) return nullptr;
+  Conn* raw = c.get();
+  conns_[brokerId] = std::move(c);
+  return raw;
 }
 
-Code Producer::createTopic(const std::string& topic, int32_t partitions) {
-  Writer w;
-  w.putStr(topic);
-  w.put<int32_t>(partitions);
-  w.put<int16_t>(1);
-  auto res = conn_.call(Api::CreateTopic, w.buf, cfg_.timeoutMs);
-  if (res.err != Err::OK) return Code::IoError;
-  Reader r(res.value.data(), res.value.size());
-  Code c = Code(r.get<int16_t>());
-  if (c == Code::None) refreshMetadata();
-  return c;
+Conn* Producer::anyConn() {
+  for (auto& [id, c] : conns_)
+    if (c->ok()) return c.get();
+  for (auto& [id, addr] : brokers_)
+    if (Conn* c = connFor(id)) return c;
+  for (auto& [host, port] : boot_) {
+    auto c = std::make_unique<Conn>();
+    if (c->connect(host, port) != Err::OK) continue;
+    Conn* raw = c.get();
+    conns_[-int32_t(conns_.size()) - 1] = std::move(c);  // bootstrap slot
+    return raw;
+  }
+  return nullptr;
 }
+
+Err Producer::connect() { return refreshMetadata(); }
 
 Err Producer::refreshMetadata() {
+  Conn* c = anyConn();
+  if (!c) return Err::IO;
   Writer w;
   w.put<int32_t>(0);  // all topics
-  auto res = conn_.call(Api::Metadata, w.buf, cfg_.timeoutMs);
-  if (res.err != Err::OK) return res.err;
+  auto res = c->call(Api::Metadata, w.buf, 5000);
+  if (res.err != Err::OK) {
+    conns_.clear();
+    return res.err;
+  }
   Reader r(res.value.data(), res.value.size());
   if (Code(r.get<int16_t>()) != Code::None) return Err::IO;
   int32_t nb = r.get<int32_t>();
@@ -190,6 +209,11 @@ Err Producer::refreshMetadata() {
     partitions_[name] = np;
   }
   return r.bad ? Err::IO : Err::OK;
+}
+
+int32_t Producer::leaderOf(const std::string& topic, int32_t partition) {
+  auto it = leaders_.find({topic, partition});
+  return it == leaders_.end() ? 0 : it->second;
 }
 
 int32_t Producer::partitionCount(const std::string& topic) {
@@ -233,29 +257,50 @@ Err Producer::sendBatch(const std::string& topic, int32_t partition, Batch& b,
   size_t n = rb.records.size();
   auto bytes = encode(rb);
   b = Batch{};
-  // Rotate the sticky partition once its batch has gone.
   if (auto it = sticky_.find(topic); it != sticky_.end() && it->second == partition) {
     int32_t np = partitionCount(topic);
     if (np > 0) it->second = (partition + 1) % np;
   }
+
   Writer w;
   w.put<int16_t>(cfg_.acks);
   w.put<int32_t>(cfg_.timeoutMs);
   w.putStr(topic);
   w.put<int32_t>(partition);
   w.putBytes(bytes.data(), bytes.size());
-  auto res = conn_.call(Api::Produce, w.buf, cfg_.timeoutMs);
-  if (res.err != Err::OK) return res.err;
-  Reader r(res.value.data(), res.value.size());
-  Code c = Code(r.get<int16_t>());
-  int64_t base = r.get<int64_t>();
-  if (r.bad) return Err::IO;
-  if (c == Code::BatchTooLarge) return Err::BATCH_TOO_LARGE;
-  if (c != Code::None) return Err::IO;
-  if (out)
-    for (size_t i = 0; i < n; ++i)
-      out->push_back({topic, partition, base + int64_t(i)});
-  return Err::OK;
+
+  // Retry across leader changes until the delivery deadline. The batch bytes
+  // are identical on every attempt, which is what milestone 6 needs for
+  // idempotent dedupe to recognise a retry.
+  const int64_t deadline = nowMs() + cfg_.deliveryTimeoutMs;
+  for (;;) {
+    int32_t leaderId = leaderOf(topic, partition);
+    Conn* c = leaderId ? connFor(leaderId) : nullptr;
+    if (c) {
+      auto res = c->call(Api::Produce, w.buf, cfg_.timeoutMs);
+      if (res.err == Err::OK) {
+        Reader r(res.value.data(), res.value.size());
+        Code code = Code(r.get<int16_t>());
+        int64_t base = r.get<int64_t>();
+        if (!r.bad) {
+          if (code == Code::None) {
+            if (out)
+              for (size_t i = 0; i < n; ++i) out->push_back({topic, partition, base + int64_t(i)});
+            return Err::OK;
+          }
+          if (code == Code::BatchTooLarge) return Err::BATCH_TOO_LARGE;
+          // NotLeader / NotEnoughReplicas are transient: refresh and retry.
+          if (code != Code::NotLeaderOrFollower && code != Code::NotEnoughReplicas)
+            return Err::IO;
+        }
+      } else {
+        conns_.erase(leaderId);  // socket is bad; redial next attempt
+      }
+    }
+    if (nowMs() >= deadline) return Err::IO;
+    std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.retryBackoffMs));
+    refreshMetadata();
+  }
 }
 
 Err Producer::flush(std::vector<RecordMeta>* out) {
@@ -268,7 +313,64 @@ Err Producer::flush(std::vector<RecordMeta>* out) {
 
 // ---- Consumer -------------------------------------------------------------
 
-Err Consumer::connect() { return conn_.connect(host_, port_); }
+Err Consumer::refreshMetadata() {
+  auto parse = [&](Conn& c) -> bool {
+    Writer w;
+    w.put<int32_t>(0);
+    auto res = c.call(Api::Metadata, w.buf, 5000);
+    if (res.err != Err::OK) return false;
+    Reader r(res.value.data(), res.value.size());
+    if (Code(r.get<int16_t>()) != Code::None) return false;
+    int32_t nb = r.get<int32_t>();
+    brokers_.clear();
+    for (int32_t i = 0; i < nb && !r.bad; ++i) {
+      int32_t id = r.get<int32_t>();
+      std::string host = r.getStr();
+      int32_t port = r.get<int32_t>();
+      brokers_[id] = {host, port};
+    }
+    int32_t nt = r.get<int32_t>();
+    for (int32_t i = 0; i < nt && !r.bad; ++i) {
+      std::string name = r.getStr();
+      int32_t np = r.get<int32_t>();
+      for (int32_t p = 0; p < np && !r.bad; ++p) {
+        int32_t idx = r.get<int32_t>();
+        int32_t leaderId = r.get<int32_t>();
+        (void)r.get<int32_t>();
+        if (name == topic_ && idx == partition_) leaderId_ = leaderId;
+      }
+    }
+    return !r.bad;
+  };
+  for (auto& [id, c] : conns_)
+    if (c->ok() && parse(*c)) return Err::OK;
+  for (auto& [id, addr] : brokers_) {
+    Conn c;
+    if (c.connect(addr.first, addr.second) == Err::OK && parse(c)) return Err::OK;
+  }
+  for (auto& [host, port] : boot_) {
+    Conn c;
+    if (c.connect(host, port) == Err::OK && parse(c)) return Err::OK;
+  }
+  return Err::IO;
+}
+
+Conn* Consumer::leaderConn() {
+  if (!leaderId_) {
+    if (refreshMetadata() != Err::OK) return nullptr;
+  }
+  auto it = conns_.find(leaderId_);
+  if (it != conns_.end() && it->second->ok()) return it->second.get();
+  auto ba = brokers_.find(leaderId_);
+  if (ba == brokers_.end()) return nullptr;
+  auto c = std::make_unique<Conn>();
+  if (c->connect(ba->second.first, ba->second.second) != Err::OK) return nullptr;
+  Conn* raw = c.get();
+  conns_[leaderId_] = std::move(c);
+  return raw;
+}
+
+Err Consumer::connect() { return refreshMetadata(); }
 
 Res<std::vector<ConsumerRecord>> Consumer::poll(int32_t maxWaitMs, int32_t minBytes) {
   Writer w;
@@ -279,17 +381,30 @@ Res<std::vector<ConsumerRecord>> Consumer::poll(int32_t maxWaitMs, int32_t minBy
   w.put<int32_t>(partition_);
   w.put<int64_t>(position_);
   w.put<int32_t>(1 << 20);
+
+  Conn* c = leaderConn();
+  if (!c) return {Err::IO, {}};
   ++fetches_;
-  auto res = conn_.call(Api::Fetch, w.buf, maxWaitMs + 5000);
-  if (res.err != Err::OK) return {res.err, {}};
+  auto res = c->call(Api::Fetch, w.buf, maxWaitMs + 5000);
+  if (res.err != Err::OK) {
+    conns_.erase(leaderId_);
+    leaderId_ = 0;
+    return {res.err, {}};
+  }
   Reader r(res.value.data(), res.value.size());
-  Code c = Code(r.get<int16_t>());
+  Code c2 = Code(r.get<int16_t>());
   hw_ = r.get<int64_t>();
   (void)r.get<int64_t>();  // logStartOffset
   auto [p, n] = r.getBytes();
   if (r.bad) return {Err::IO, {}};
-  if (c == Code::OffsetOutOfRange) return {Err::OFFSET_OUT_OF_RANGE, {}};
-  if (c != Code::None) return {Err::IO, {}};
+  if (c2 == Code::OffsetOutOfRange) return {Err::OFFSET_OUT_OF_RANGE, {}};
+  if (c2 == Code::NotLeaderOrFollower || c2 == Code::UnknownTopicOrPartition) {
+    // Leadership moved. Drop the stale route and let the caller poll again.
+    leaderId_ = 0;
+    refreshMetadata();
+    return {Err::OK, {}};
+  }
+  if (c2 != Code::None) return {Err::IO, {}};
 
   std::vector<ConsumerRecord> out;
   // A fetch returns whole batches, and the first one may start below the
@@ -318,12 +433,14 @@ Res<int64_t> Consumer::listOffset(int64_t timestamp) {
   w.putStr(topic_);
   w.put<int32_t>(partition_);
   w.put<int64_t>(timestamp);
-  auto res = conn_.call(Api::ListOffsets, w.buf, 5000);
+  Conn* conn = leaderConn();
+  if (!conn) return {Err::IO, 0};
+  auto res = conn->call(Api::ListOffsets, w.buf, 5000);
   if (res.err != Err::OK) return {res.err, 0};
   Reader r(res.value.data(), res.value.size());
-  Code c = Code(r.get<int16_t>());
+  Code code = Code(r.get<int16_t>());
   int64_t off = r.get<int64_t>();
-  if (r.bad || c != Code::None) return {Err::IO, 0};
+  if (r.bad || code != Code::None) return {Err::IO, 0};
   return {Err::OK, off};
 }
 

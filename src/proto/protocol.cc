@@ -27,6 +27,8 @@ const char* codeName(Code c) {
     case Code::InvalidRequest: return "INVALID_REQUEST";
     case Code::NotEnoughReplicas: return "NOT_ENOUGH_REPLICAS";
     case Code::NotLeaderOrFollower: return "NOT_LEADER_OR_FOLLOWER";
+    case Code::StaleBrokerEpoch: return "STALE_BROKER_EPOCH";
+    case Code::NotController: return "NOT_CONTROLLER";
   }
   return "?";
 }

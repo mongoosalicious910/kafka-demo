@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 
 #include "log/record_batch.h"
 
@@ -113,6 +114,20 @@ Err Broker::openPartitions() {
     if (err != Err::OK) return err;
     topics_[a->topic][a->index] = std::make_unique<Partition>(std::move(log), *a, id_);
   }
+  startedMs_ = nowMs();
+  // Broker epoch: bumped on every start, so a fenced broker that comes back
+  // is recognisably a new incarnation.
+  {
+    std::ifstream in(dir_ + "/broker.epoch");
+    if (in) in >> brokerEpoch_;
+    ++brokerEpoch_;
+    std::ofstream out(dir_ + "/broker.epoch", std::ios::trunc);
+    out << brokerEpoch_ << "\n";
+  }
+  seedLeadershipFromConfig();
+  if (Err e = loadPersisted(); e != Err::OK) return e;
+  for (auto& [k, l] : leadership_) applyOneLocally(l);
+  leadershipDirty_ = true;
   return Err::OK;
 }
 
@@ -138,6 +153,7 @@ std::optional<std::vector<uint8_t>> Broker::onRequest(int connId, Api api, int32
     case Api::Metadata: return doMetadata(r);
     case Api::ListOffsets: return doListOffsets(r);
     case Api::DescribePartition: return doDescribe(r);
+    case Api::Heartbeat: return doHeartbeat(r);
     case Api::CreateTopic: {
       // Topics come from the static cluster config in milestone 3.
       Writer w;
@@ -184,7 +200,7 @@ std::optional<std::vector<uint8_t>> Broker::doProduce(int connId, int32_t corrId
   if (acks != -1) return produceResp(Code::None, base);    // leader append is enough
   if (part->highWatermark() > last) return produceResp(Code::None, base);
   // acks=all: one response, sent once the ISR has it.
-  parkedProduce_.push_back({connId, corrId, topic, idx, last, nowMs() + timeoutMs});
+  parkedProduce_.push_back({connId, corrId, topic, idx, base, last, nowMs() + timeoutMs});
   parkedN_.store(int(parkedFetch_.size() + parkedProduce_.size()), std::memory_order_release);
   return std::nullopt;
 }
@@ -265,6 +281,7 @@ std::optional<std::vector<uint8_t>> Broker::doFetch(int connId, int32_t corrId, 
 void Broker::tick(std::vector<Deferred>& out) {
   int64_t t = nowMs();
   for (Partition* p : allPartitions()) p->maintainIsr(t, cfg_.replicaLagTimeMaxMs);
+  maybeRunController(t);
 
   for (size_t i = 0; i < parkedProduce_.size();) {
     auto& pp = parkedProduce_[i];
@@ -276,8 +293,11 @@ void Broker::tick(std::vector<Deferred>& out) {
       Code c = committed ? Code::None
                : lost    ? Code::NotEnoughReplicas
                          : Code::IoError;  // timed out before commit
+      // The response field is the BASE offset. Returning lastOffset here
+      // shifted every committed batch's reported offsets forward by its own
+      // length, so the producer recorded offsets that do not exist.
       out.push_back({pp.connId, pp.corrId,
-                     produceResp(c, committed ? pp.lastOffset : -1)});
+                     produceResp(c, committed ? pp.baseOffset : -1)});
       parkedProduce_[i] = std::move(parkedProduce_.back());
       parkedProduce_.pop_back();
     } else {
@@ -313,7 +333,7 @@ std::vector<uint8_t> Broker::doMetadata(Reader& r) {
   for (auto& b : cluster_.brokers) {
     w.put<int32_t>(b.id);
     w.putStr(b.host);
-    w.put<int32_t>(b.port);
+    w.put<int32_t>(b.id == id_ && boundPort_ ? boundPort_ : b.port);
   }
   std::map<std::string, std::vector<const PartitionAssignment*>> byTopic;
   for (auto& p : cluster_.partitions) byTopic[p.topic].push_back(&p);
@@ -322,10 +342,20 @@ std::vector<uint8_t> Broker::doMetadata(Reader& r) {
     w.putStr(name);
     w.put<int32_t>(int32_t(parts.size()));
     for (auto* a : parts) {
+      // Current leadership, NOT the static assignment: after an election the
+      // config's leaderId is stale, and a client told the old leader will
+      // retry against a dead broker until its delivery timeout.
+      int32_t leaderId = a->leaderId, epoch = 0;
+      auto it = leadership_.find({a->topic, a->index});
+      if (it != leadership_.end()) {
+        leaderId = it->second.leaderId;
+        epoch = it->second.leaderEpoch;
+      }
+      if (Partition* local = partition(a->topic, a->index))
+        epoch = std::max(epoch, local->leaderEpoch());
       w.put<int32_t>(a->index);
-      w.put<int32_t>(a->leaderId);
-      Partition* local = partition(a->topic, a->index);
-      w.put<int32_t>(local ? local->leaderEpoch() : 0);
+      w.put<int32_t>(leaderId);
+      w.put<int32_t>(epoch);
     }
   }
   return w.buf;
@@ -367,6 +397,292 @@ std::vector<uint8_t> Broker::doListOffsets(Reader& r) {
   }
   w.put<int16_t>(int16_t(Code::None));
   w.put<int64_t>(ts == kEarliest ? part->log().logStartOffset() : part->highWatermark());
+  return w.buf;
+}
+
+}  // namespace ob
+
+// ---- leadership transitions ------------------------------------------------
+
+namespace ob {
+
+bool Partition::becomeLeader(int32_t epoch, const std::vector<int32_t>& isr) {
+  bool changed = (leaderId_ != selfId_) || (epoch != leaderEpoch_);
+  leaderId_ = selfId_;
+  leaderEpoch_ = epoch;
+  int64_t now = nowMs();
+  // A new leader starts every other replica out of sync and lets them prove
+  // themselves by fetching. Otherwise a replica that is actually far behind
+  // would hold the high-water mark hostage from the first tick.
+  for (int32_t r : replicas_) {
+    if (r == selfId_) continue;
+    Follower& f = followers_[r];
+    f.lastCaughtUpMs = now;
+    f.inSync = std::find(isr.begin(), isr.end(), r) != isr.end();
+    f.leo = std::min(f.leo, log_->logEndOffset());
+  }
+  // The high-water mark never moves backwards (I4), but a fresh leader cannot
+  // claim more than it actually holds.
+  hw_ = std::min(hw_, log_->logEndOffset());
+  recomputeHighWatermark();
+  return changed;
+}
+
+bool Partition::becomeFollower(int32_t leaderId, int32_t epoch) {
+  bool changed = (leaderId_ != leaderId) || (epoch != leaderEpoch_);
+  leaderId_ = leaderId;
+  leaderEpoch_ = epoch;
+  followers_.clear();
+  hw_ = std::min(hw_, log_->logEndOffset());
+  return changed;
+}
+
+// ---- membership ------------------------------------------------------------
+
+std::vector<int32_t> Broker::liveBrokers() const {
+  int64_t now = nowMs();
+  std::vector<int32_t> out{id_};
+  for (auto& [bid, st] : peers_)
+    if (now - st.lastSeenMs <= cfg_.brokerSessionTimeoutMs) out.push_back(bid);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+int32_t Broker::controllerId() const {
+  auto live = liveBrokers();
+  return live.empty() ? id_ : live.front();
+}
+
+void Broker::notePeerAlive(int32_t brokerId, int64_t now) {
+  if (brokerId == id_) return;
+  peers_[brokerId].lastSeenMs = now;
+}
+
+std::vector<PartitionReport> Broker::selfReport() {
+  std::vector<PartitionReport> out;
+  for (Partition* p : allPartitions()) {
+    PartitionReport r;
+    r.topic = p->topic();
+    r.index = p->index();
+    r.isLeader = p->isLeader();
+    r.leaderEpoch = p->leaderEpoch();
+    r.logEndOffset = p->log().logEndOffset();
+    if (r.isLeader) r.isr = p->isr();
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+bool Broker::takeLeadershipDirty() {
+  bool d = leadershipDirty_;
+  leadershipDirty_ = false;
+  return d;
+}
+
+void Broker::seedLeadershipFromConfig() {
+  for (auto& a : cluster_.partitions) {
+    LeaderAndIsr l;
+    l.topic = a.topic;
+    l.index = a.index;
+    l.leaderId = a.leaderId;
+    l.leaderEpoch = 0;
+    l.isr = a.replicas;
+    leadership_[{a.topic, a.index}] = std::move(l);
+  }
+}
+
+Err Broker::loadPersisted() {
+  std::ifstream f(dir_ + "/metadata");
+  if (!f) return Err::OK;  // first start
+  int32_t ce = 0;
+  f >> ce;
+  controllerEpoch_ = std::max(controllerEpoch_, ce);
+  std::string topic;
+  while (f >> topic) {
+    LeaderAndIsr l;
+    l.topic = topic;
+    int32_t n = 0;
+    if (!(f >> l.index >> l.leaderId >> l.leaderEpoch >> n)) break;
+    for (int32_t i = 0; i < n; ++i) {
+      int32_t r = 0;
+      f >> r;
+      l.isr.push_back(r);
+    }
+    auto it = leadership_.find({l.topic, l.index});
+    // Persisted epochs win over the config's seed values.
+    if (it == leadership_.end() || l.leaderEpoch >= it->second.leaderEpoch)
+      leadership_[{l.topic, l.index}] = std::move(l);
+  }
+  return Err::OK;
+}
+
+void Broker::persist() {
+  std::ofstream f(dir_ + "/metadata.tmp", std::ios::trunc);
+  if (!f) return;
+  f << controllerEpoch_ << "\n";
+  for (auto& [k, l] : leadership_) {
+    f << l.topic << " " << l.index << " " << l.leaderId << " " << l.leaderEpoch << " "
+      << l.isr.size();
+    for (int32_t r : l.isr) f << " " << r;
+    f << "\n";
+  }
+  f.close();
+  std::error_code ec;
+  fs::rename(dir_ + "/metadata.tmp", dir_ + "/metadata", ec);
+}
+
+void Broker::applyOneLocally(const LeaderAndIsr& l) {
+  Partition* p = partition(l.topic, l.index);
+  if (!p) return;
+  // Never move backwards in leader epoch.
+  if (l.leaderEpoch < p->leaderEpoch()) return;
+  bool changed = (l.leaderId == id_) ? p->becomeLeader(l.leaderEpoch, l.isr)
+                                     : p->becomeFollower(l.leaderId, l.leaderEpoch);
+  if (changed) leadershipDirty_ = true;
+}
+
+bool Broker::applyLeadership(const std::vector<LeaderAndIsr>& v, int32_t ctrlEpoch) {
+  if (ctrlEpoch < controllerEpoch_) return false;  // stale controller
+  controllerEpoch_ = ctrlEpoch;
+  bool any = false;
+  for (auto& l : v) {
+    auto it = leadership_.find({l.topic, l.index});
+    if (it != leadership_.end() && l.leaderEpoch < it->second.leaderEpoch) continue;
+    leadership_[{l.topic, l.index}] = l;
+    applyOneLocally(l);
+    any = true;
+  }
+  if (any) persist();
+  return any;
+}
+
+void Broker::maybeRunController(int64_t /*now*/) {
+  auto live = liveBrokers();
+  // A controller must see a MAJORITY of the configured brokers before it acts.
+  // Without this, a broker that has not yet heard from anyone (at startup, or
+  // when isolated) sees live = {self}, declares itself controller, finds every
+  // other leader "dead" and seizes every partition. With three brokers all
+  // starting at once, all three would do it simultaneously.
+  if (live.size() * 2 <= cluster_.brokers.size()) {
+    wasController_ = false;
+    return;
+  }
+  bool amController = !live.empty() && live.front() == id_;
+  if (!amController) {
+    wasController_ = false;
+    return;
+  }
+  if (!wasController_) {
+    // Taking over: bump the controller epoch so a stale controller's commands
+    // are rejected by everyone else.
+    ++controllerEpoch_;
+    wasController_ = true;
+    leadershipDirty_ = true;
+  }
+
+  auto isLive = [&](int32_t b) {
+    return std::find(live.begin(), live.end(), b) != live.end();
+  };
+  bool changed = false;
+  for (auto& a : cluster_.partitions) {
+    auto key = std::make_pair(a.topic, a.index);
+    LeaderAndIsr& cur = leadership_[key];
+    if (cur.topic.empty()) {
+      cur.topic = a.topic;
+      cur.index = a.index;
+      cur.leaderId = a.leaderId;
+      cur.isr = a.replicas;
+    }
+    // Trust the current leader's own report of the ISR, if it is still alive.
+    if (isLive(cur.leaderId)) {
+      auto pit = peers_.find(cur.leaderId);
+      const PartitionReport* rep = nullptr;
+      if (cur.leaderId == id_) {
+        Partition* p = partition(a.topic, a.index);
+        if (p && p->isLeader()) {
+          cur.isr = p->isr();
+        }
+      } else if (pit != peers_.end()) {
+        auto rit = pit->second.reports.find(key);
+        if (rit != pit->second.reports.end() && rit->second.isLeader) rep = &rit->second;
+        if (rep) cur.isr = rep->isr;
+      }
+      continue;  // leader healthy, nothing to elect
+    }
+
+    // Leader is gone. Elect ONLY from the last known ISR (unclean election is
+    // what loses acknowledged data), preferring assignment order.
+    int32_t winner = 0;
+    for (int32_t r : a.replicas) {
+      bool inIsr = std::find(cur.isr.begin(), cur.isr.end(), r) != cur.isr.end();
+      if (inIsr && isLive(r)) {
+        winner = r;
+        break;
+      }
+    }
+    if (winner == 0) continue;  // partition stays offline rather than lose data
+    std::vector<int32_t> newIsr;
+    for (int32_t r : cur.isr)
+      if (isLive(r)) newIsr.push_back(r);
+    if (newIsr.empty()) newIsr.push_back(winner);
+    cur.leaderId = winner;
+    cur.leaderEpoch += 1;
+    cur.isr = newIsr;
+    applyOneLocally(cur);
+    changed = true;
+  }
+  if (changed) persist();
+}
+
+std::vector<uint8_t> Broker::doHeartbeat(Reader& r) {
+  int32_t peerId = r.get<int32_t>();
+  int32_t peerEpoch = r.get<int32_t>();
+  int32_t n = r.get<int32_t>();
+  std::vector<PartitionReport> reports;
+  for (int32_t i = 0; i < n && !r.bad; ++i) {
+    PartitionReport pr;
+    pr.topic = r.getStr();
+    pr.index = r.get<int32_t>();
+    pr.isLeader = r.get<int8_t>() != 0;
+    pr.leaderEpoch = r.get<int32_t>();
+    pr.logEndOffset = r.get<int64_t>();
+    int32_t ni = r.get<int32_t>();
+    for (int32_t j = 0; j < ni && !r.bad; ++j) pr.isr.push_back(r.get<int32_t>());
+    reports.push_back(std::move(pr));
+  }
+  Writer w;
+  if (r.bad) {
+    w.put<int16_t>(int16_t(Code::InvalidRequest));
+    return w.buf;
+  }
+  PeerState& ps = peers_[peerId];
+  // A revived broker must re-register before it is believed again (fencing).
+  if (peerEpoch < ps.brokerEpoch) {
+    w.put<int16_t>(int16_t(Code::StaleBrokerEpoch));
+    return w.buf;
+  }
+  if (peerEpoch > ps.brokerEpoch) ps.reports.clear();
+  ps.brokerEpoch = peerEpoch;
+  ps.lastSeenMs = nowMs();
+  for (auto& pr : reports) ps.reports[{pr.topic, pr.index}] = pr;
+
+  const bool amController = isController();
+  w.put<int16_t>(int16_t(Code::None));
+  w.put<int32_t>(id_);
+  w.put<int32_t>(controllerId());
+  w.put<int32_t>(controllerEpoch_);
+  w.put<int8_t>(amController ? 1 : 0);
+  if (amController) {
+    w.put<int32_t>(int32_t(leadership_.size()));
+    for (auto& [k, l] : leadership_) {
+      w.putStr(l.topic);
+      w.put<int32_t>(l.index);
+      w.put<int32_t>(l.leaderId);
+      w.put<int32_t>(l.leaderEpoch);
+      w.put<int32_t>(int32_t(l.isr.size()));
+      for (int32_t i : l.isr) w.put<int32_t>(i);
+    }
+  }
   return w.buf;
 }
 

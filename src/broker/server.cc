@@ -32,6 +32,7 @@ Err Server::listenOn(int32_t port) {
   socklen_t sl = sizeof a;
   if (::getsockname(listenFd_, reinterpret_cast<sockaddr*>(&a), &sl) != 0) return Err::IO;
   port_ = ntohs(a.sin_port);
+  broker_.setBoundPort(port_);
   if (::listen(listenFd_, 64) != 0) return Err::IO;
   if (!setNonBlocking(listenFd_)) return Err::IO;
   return Err::OK;
@@ -111,6 +112,7 @@ void Server::closeConn(int fd) {
 void Server::runLoop() {
   running_ = true;
   fetcher_.build();
+  control_.build();
   std::vector<Deferred> ready;
   std::vector<pollfd> pfds;
   while (!stop_.load(std::memory_order_acquire)) {
@@ -122,6 +124,8 @@ void Server::runLoop() {
     // appends to a Log.
     const size_t serverFds = pfds.size();
     fetcher_.addPollFds(pfds);
+    const size_t afterFetcher = pfds.size();
+    control_.addPollFds(pfds);
 
     int rc = eintr([&] { return ::poll(pfds.data(), pfds.size(), 20); });
     if (rc < 0) break;
@@ -146,12 +150,17 @@ void Server::runLoop() {
     }
     for (int fd : dead) closeConn(fd);
 
-    fetcher_.handleEvents(pfds.data() + serverFds, pfds.size() - serverFds);
-    fetcher_.tick();
+    fetcher_.handleEvents(pfds.data() + serverFds, afterFetcher - serverFds);
+    control_.handleEvents(pfds.data() + afterFetcher, pfds.size() - afterFetcher);
+    control_.tick();
 
-    // ISR maintenance, plus parked produce/fetch whose condition now holds.
+    // ISR maintenance, controller election, plus parked produce/fetch whose
+    // condition now holds.
     ready.clear();
     broker_.tick(ready);
+    // Leadership moved: re-point the replica fetcher at the new leaders.
+    if (broker_.takeLeadershipDirty()) fetcher_.build();
+    fetcher_.tick();
     for (auto& d : ready) queue(d.connId, d.corrId, d.body);
     for (auto& [fd, c] : conns_)
       if (!c.out.empty()) drain(c);

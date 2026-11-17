@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,15 +49,22 @@ struct ProducerConfig {
   int32_t lingerMs = 5;
   int32_t batchBytes = 16 * 1024;
   int32_t timeoutMs = 30000;
+  // Total time to keep retrying a batch across metadata refreshes and leader
+  // changes before giving up.
+  int32_t deliveryTimeoutMs = 20000;
+  int32_t retryBackoffMs = 50;
 };
+
+using Bootstrap = std::vector<std::pair<std::string, int32_t>>;
 
 class Producer {
  public:
   Producer(std::string host, int32_t port, ProducerConfig cfg = {})
-      : host_(std::move(host)), port_(port), cfg_(cfg) {}
+      : boot_{{std::move(host), port}}, cfg_(cfg) {}
+  Producer(Bootstrap boot, ProducerConfig cfg = {}) : boot_(std::move(boot)), cfg_(cfg) {}
   Err connect();
-  Code createTopic(const std::string& topic, int32_t partitions);
   Err refreshMetadata();
+  int32_t leaderOf(const std::string& topic, int32_t partition);
   int32_t partitionCount(const std::string& topic);
 
   // Buffers the record. Flushes automatically once the batch is full.
@@ -74,11 +82,14 @@ class Producer {
   };
   Err sendBatch(const std::string& topic, int32_t partition, Batch& b,
                 std::vector<RecordMeta>* out);
+  // Connection to a specific broker, dialled on demand.
+  Conn* connFor(int32_t brokerId);
+  // Any reachable broker, for metadata.
+  Conn* anyConn();
 
-  std::string host_;
-  int32_t port_;
+  Bootstrap boot_;
   ProducerConfig cfg_;
-  Conn conn_;
+  std::map<int32_t, std::unique_ptr<Conn>> conns_;
   std::map<std::string, int32_t> partitions_;              // topic -> count
   std::map<int32_t, std::pair<std::string, int32_t>> brokers_;        // id -> host:port
   std::map<std::pair<std::string, int32_t>, int32_t> leaders_;        // partition -> broker id
@@ -94,7 +105,8 @@ struct ConsumerRecord {
 
 class Consumer {
  public:
-  Consumer(std::string host, int32_t port) : host_(std::move(host)), port_(port) {}
+  Consumer(std::string host, int32_t port) : boot_{{std::move(host), port}} {}
+  Consumer(Bootstrap boot) : boot_(std::move(boot)) {}
   Err connect();
   void assign(std::string topic, int32_t partition) {
     topic_ = std::move(topic);
@@ -112,9 +124,13 @@ class Consumer {
   Res<int64_t> listOffset(int64_t timestamp);
 
  private:
-  std::string host_;
-  int32_t port_;
-  Conn conn_;
+  Err refreshMetadata();
+  Conn* leaderConn();
+
+  Bootstrap boot_;
+  std::map<int32_t, std::unique_ptr<Conn>> conns_;
+  std::map<int32_t, std::pair<std::string, int32_t>> brokers_;
+  int32_t leaderId_ = 0;
   std::string topic_;
   int32_t partition_ = 0;
   int64_t position_ = 0, hw_ = 0, fetches_ = 0;

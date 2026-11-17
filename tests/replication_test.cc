@@ -89,7 +89,9 @@ TEST_F(Cluster, StalledFollowerLeavesIsrThenRejoins) {
 // 3. Below min.insync.replicas, the leader refuses writes but still serves reads.
 TEST_F(Cluster, BelowMinIsrRefusesWritesButStillServesReads) {
   launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/700);
-  Producer prod("127.0.0.1", leaderPort());
+  ProducerConfig pc;
+  pc.deliveryTimeoutMs = 2000;  // asserting a failure; fail fast
+  Producer prod("127.0.0.1", leaderPort(), pc);
   ASSERT_EQ(prod.connect(), Err::OK);
   for (int i = 0; i < 5; ++i)
     ASSERT_EQ(prod.send("orders", std::nullopt, "r" + std::to_string(i)), Err::OK);

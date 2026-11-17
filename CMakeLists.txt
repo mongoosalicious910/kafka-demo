@@ -29,6 +29,7 @@ add_library(orderbus_core
   src/broker/cluster.cc
   src/broker/broker.cc
   src/broker/fetcher.cc
+  src/broker/control.cc
   src/broker/server.cc
   src/client/client.cc)
 target_include_directories(orderbus_core PUBLIC src)
@@ -55,3 +56,10 @@ target_link_libraries(replication_test orderbus_core GTest::gtest_main)
 gtest_discover_tests(replication_test
   PROPERTIES ENVIRONMENT "ORDERBUS_BROKER_BIN=$<TARGET_FILE:orderbus-broker>")
 add_dependencies(replication_test orderbus-broker)
+
+add_executable(failover_test tests/failover_test.cc)
+target_include_directories(failover_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(failover_test orderbus_core GTest::gtest_main)
+gtest_discover_tests(failover_test
+  PROPERTIES ENVIRONMENT "ORDERBUS_BROKER_BIN=$<TARGET_FILE:orderbus-broker>")
+add_dependencies(failover_test orderbus-broker)

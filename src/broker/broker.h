@@ -16,6 +16,9 @@ namespace ob {
 int64_t nowMs();
 
 struct BrokerConfig {
+  int64_t heartbeatIntervalMs = 300;
+  // A broker unheard from for this long is fenced and loses its leadership.
+  int64_t brokerSessionTimeoutMs = 2000;
   // A batch larger than the replica fetch size can never be replicated, which
   // wedges the partition permanently. Validated at startup.
   int32_t replicaFetchMaxBytes = 1 << 20;
@@ -44,6 +47,12 @@ class Partition {
   int32_t leaderId() const { return leaderId_; }
   bool isLeader() const { return leaderId_ == selfId_; }
   const std::vector<int32_t>& replicas() const { return replicas_; }
+
+  // --- leadership transitions (driven by the controller) ---
+  // Returns true if the role actually changed, so the caller can re-point the
+  // replica fetcher.
+  bool becomeLeader(int32_t epoch, const std::vector<int32_t>& isr);
+  bool becomeFollower(int32_t leaderId, int32_t epoch);
 
   // --- leader side ---
   // A follower asking for `fetchOffset` has everything below it.
@@ -96,6 +105,46 @@ class Broker {
   const ClusterConfig& cluster() const { return cluster_; }
   const BrokerConfig& config() const { return cfg_; }
   int parkedCount() const { return parkedN_.load(std::memory_order_acquire); }
+  // The port actually bound, which differs from the config when it asked for
+  // an ephemeral one. Metadata must advertise this, not the config value, or
+  // clients cannot dial the leader they were just told about.
+  void setBoundPort(int32_t p) { boundPort_ = p; }
+
+  // --- membership / controller ---
+  int32_t brokerEpoch() const { return brokerEpoch_; }
+  int32_t controllerEpoch() const { return controllerEpoch_; }
+  // Lowest live broker id. No consensus protocol: see CLAUDE.md.
+  int32_t controllerId() const;
+  bool isController() const { return controllerId() == id_; }
+  std::vector<int32_t> liveBrokers() const;
+
+  // Everything this broker knows about its own replicas, for an outgoing
+  // heartbeat.
+  std::vector<PartitionReport> selfReport();
+  // A peer answered our heartbeat, so it is alive.
+  void notePeerAlive(int32_t brokerId, int64_t now);
+  // Leadership decided by a controller. Ignored if its epoch is stale.
+  bool applyLeadership(const std::vector<LeaderAndIsr>& v, int32_t ctrlEpoch);
+  const std::map<std::pair<std::string, int32_t>, LeaderAndIsr>& leadership() const {
+    return leadership_;
+  }
+  // Runs election if this broker is the controller. Called from tick().
+  void maybeRunController(int64_t now);
+  // True once since the last call if any local role changed; the replica
+  // fetcher must then re-point at the new leaders.
+  bool takeLeadershipDirty();
+
+ private:
+  struct PeerState {
+    int64_t lastSeenMs = 0;
+    int32_t brokerEpoch = 0;
+    std::map<std::pair<std::string, int32_t>, PartitionReport> reports;
+  };
+  std::vector<uint8_t> doHeartbeat(Reader& r);
+  void seedLeadershipFromConfig();
+  Err loadPersisted();
+  void persist();
+  void applyOneLocally(const LeaderAndIsr& l);
 
  private:
   struct ParkedFetch {
@@ -109,6 +158,7 @@ class Broker {
     int32_t corrId;
     std::string topic;
     int32_t partition;
+    int64_t baseOffset;  // what the response must carry
     int64_t lastOffset;  // commits once hw > lastOffset
     int64_t deadlineMs;
   };
@@ -129,6 +179,15 @@ class Broker {
   std::map<std::string, std::map<int32_t, std::unique_ptr<Partition>>> topics_;
   std::vector<ParkedFetch> parkedFetch_;
   std::vector<ParkedProduce> parkedProduce_;
+
+  int32_t boundPort_ = 0;
+  int32_t brokerEpoch_ = 1;
+  int32_t controllerEpoch_ = 0;
+  bool wasController_ = false;
+  bool leadershipDirty_ = false;
+  int64_t startedMs_ = 0;
+  std::map<int32_t, PeerState> peers_;
+  std::map<std::pair<std::string, int32_t>, LeaderAndIsr> leadership_;
 };
 
 }  // namespace ob

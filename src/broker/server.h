@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "broker/broker.h"
+#include "broker/control.h"
 #include "broker/fetcher.h"
 
 namespace ob {
@@ -20,7 +21,7 @@ namespace ob {
 // difference to matter.
 class Server {
  public:
-  Server(Broker& b) : broker_(b), fetcher_(b) {}
+  Server(Broker& b) : broker_(b), fetcher_(b), control_(b) {}
   ~Server() { stop(); }
 
   Err listenOn(int32_t port);  // port 0 = ephemeral; read back with port()
@@ -44,6 +45,7 @@ class Server {
 
   Broker& broker_;
   ReplicaFetcher fetcher_;
+  ControlLink control_;
   int listenFd_ = -1;
   int32_t port_ = 0;
   std::map<int, Conn> conns_;  // by fd

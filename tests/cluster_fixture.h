@@ -174,7 +174,50 @@ class Cluster : public ::testing::Test {
     n.pid = -1;
     n.dead = true;
   }
+  // Restart a killed broker on its original port and data directory.
+  void restart(int32_t id) {
+    Node& n = node(id);
+    ASSERT_TRUE(n.dead) << "broker " << id << " is still running";
+    spawn(n, minIsr_, lagMs_);
+    ASSERT_TRUE(waitFor([&] { return canConnect(n.port); }))
+        << "broker " << id << " never came back on " << n.port;
+  }
+
   int32_t portOf(int32_t id) { return node(id).port; }
+  ob::Bootstrap allBrokers() {
+    ob::Bootstrap b;
+    for (auto& n : nodes)
+      if (!n.dead) b.push_back({"127.0.0.1", n.port});
+    return b;
+  }
+  // Ask every live broker who leads this partition. Returns 0 if nobody does.
+  int32_t currentLeader(int32_t partition = 0) {
+    int32_t best = 0, bestEpoch = -1;
+    for (auto& n : nodes) {
+      if (n.dead || n.stopped) continue;
+      auto d = ob::describePartition("127.0.0.1", n.port, topic_, partition);
+      if (d.err != ob::Err::OK) continue;
+      if (d.value.isLeader && d.value.leaderEpoch > bestEpoch) {
+        bestEpoch = d.value.leaderEpoch;
+        best = d.value.brokerId;
+      }
+    }
+    return best;
+  }
+  int32_t controllerSeenBy(int32_t brokerId) {
+    ob::Conn c;
+    if (c.connect("127.0.0.1", portOf(brokerId)) != ob::Err::OK) return 0;
+    ob::Writer w;
+    w.put<int32_t>(999);        // a broker id nobody uses
+    w.put<int32_t>(1'000'000);  // very high epoch, so never stale
+    w.put<int32_t>(0);
+    auto res = c.call(ob::Api::Heartbeat, w.buf, 3000);
+    if (res.err != ob::Err::OK) return 0;
+    ob::Reader r(res.value.data(), res.value.size());
+    if (ob::Code(r.get<int16_t>()) != ob::Code::None) return 0;
+    (void)r.get<int32_t>();  // responder id
+    return r.get<int32_t>();  // its view of the controller
+  }
   int32_t leaderPort(int32_t partition = 0) {
     return portOf((partition % int32_t(nodes.size())) + 1);
   }
