@@ -51,6 +51,10 @@ enum class Code : int16_t {
   OutOfOrderSequence = 13,
   InvalidProducerEpoch = 14,
   UnknownProducerId = 15,
+  // The records may well have been written; the caller simply does not know.
+  // It must retry the IDENTICAL batch rather than move on, or it will reuse
+  // the sequence number for different records.
+  RequestTimedOut = 16,
 };
 Code codeOf(Err e);
 const char* codeName(Code c);
@@ -201,6 +205,7 @@ struct PartitionDesc {
   bool truncating = false;      // follower has not yet validated against the leader
   int32_t lastEpoch = -1;       // epoch of the newest batch in this replica's log
   int64_t lastTruncatedTo = -1; // offset this replica last truncated to, -1 if never
+  int64_t duplicatesBlocked = 0;// retried batches recognised and not appended
   // (epoch, first offset carrying it). Lets a viewer colour any offset by the
   // leadership that wrote it, which is what makes divergence visible.
   std::vector<std::pair<int32_t, int64_t>> epochs;

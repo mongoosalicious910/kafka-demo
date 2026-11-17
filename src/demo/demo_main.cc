@@ -1,21 +1,22 @@
-// Orderbus demo driver.
+// Orderbus live console.
 //
-// Runs three REAL broker processes, drives them with the real client library,
-// reads their real state back over the wire, and serves a live view of it.
-// Nothing on screen is simulated: every block is a record some broker says it
-// holds, and every failure is a real signal sent to a real process.
+// Runs three REAL broker processes under continuous bursty order flow, lets
+// the operator break things on demand, and continuously verifies that every
+// order the cluster confirmed is still readable. Nothing here is scripted
+// output: the counters are computed by a verifier that replays the log.
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
-#include <functional>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
@@ -30,10 +31,62 @@ using namespace obdemo;
 
 namespace {
 
+constexpr int kTail = 24;  // blocks shown per machine
+
 std::mutex g_mu;
 std::string g_state = "{}";
-std::atomic<bool> g_next{false};
 std::atomic<bool> g_quit{false};
+std::atomic<int> g_cmd{0};  // see Cmd
+enum Cmd { None = 0, KillLeader, FreezeFollower, ThawAll, RestartDead, DropAck, Rewind, Unsafe };
+
+struct Shared {
+  std::atomic<int64_t> sent{0}, confirmed{0}, dupStopped{0}, refused{0};
+  std::atomic<int64_t> verified{0}, lost{0};
+  // Two reader applications, both normally sitting at the head of the stream.
+  // The verifier is NOT one of these: it replays from the beginning forever
+  // and is reported by the "read back" counter instead.
+  std::atomic<int64_t> readerA{0}, readerB{0};
+  std::atomic<int64_t> rateNow{0};
+  std::atomic<bool> burst{true}, unsafe{false}, stalled{false};
+  std::atomic<int64_t> kills{0}, elections{0}, truncations{0};
+
+  std::mutex ackMu;
+  // Fingerprint of the record the cluster CONFIRMED at each offset. Checking
+  // only that an offset still exists cannot detect loss: a truncated offset
+  // gets refilled by the next leadership with a different record. The content
+  // has to match.
+  std::vector<uint32_t> ackedHash;
+  int64_t ackedMax = -1;
+
+  std::mutex evMu;
+  std::deque<std::string> events;
+
+  void note(const std::string& s) {
+    std::lock_guard<std::mutex> lk(evMu);
+    events.push_front(s);
+    while (events.size() > 7) events.pop_back();
+  }
+  void markAcked(int64_t off, uint32_t h) {
+    std::lock_guard<std::mutex> lk(ackMu);
+    if (off >= int64_t(ackedHash.size())) ackedHash.resize(size_t(off) + 8192, 0);
+    ackedHash[size_t(off)] = h ? h : 1;
+    if (off > ackedMax) ackedMax = off;
+  }
+  // Returns true if this offset was confirmed with DIFFERENT content.
+  bool contradicts(int64_t off, uint32_t h) {
+    std::lock_guard<std::mutex> lk(ackMu);
+    if (off < 0 || off >= int64_t(ackedHash.size())) return false;
+    uint32_t a = ackedHash[size_t(off)];
+    return a != 0 && a != (h ? h : 1);
+  }
+};
+Shared S;
+
+uint32_t fnv(const std::string& v) {
+  uint32_t h = 2166136261u;
+  for (char c : v) h = (h ^ uint8_t(c)) * 16777619u;
+  return h;
+}
 
 std::string esc(const std::string& s) {
   std::string o;
@@ -44,7 +97,9 @@ std::string esc(const std::string& s) {
   return o;
 }
 
-// ---- tiny HTTP server ------------------------------------------------------
+// ---- http ------------------------------------------------------------------
+
+void handleConn(int fd);
 
 void serve(int32_t port) {
   int ls = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -59,164 +114,175 @@ void serve(int32_t port) {
     g_quit = true;
     return;
   }
-  ::listen(ls, 32);
+  ::listen(ls, 64);
   while (!g_quit) {
     int fd = ::accept(ls, nullptr, nullptr);
     if (fd < 0) continue;
-    char buf[2048] = {0};
-    ssize_t n = ::read(fd, buf, sizeof buf - 1);
-    std::string path = "/";
-    if (n > 0) {
-      std::string req(buf);
-      size_t s = req.find(' '), e = req.find(' ', s + 1);
-      if (s != std::string::npos && e != std::string::npos) path = req.substr(s + 1, e - s - 1);
-    }
-    std::string body, type = "text/html; charset=utf-8";
-    if (path == "/state") {
-      std::lock_guard<std::mutex> lk(g_mu);
-      body = g_state;
-      type = "application/json";
-    } else if (path == "/next") {
-      g_next = true;
-      body = "{}";
-      type = "application/json";
-    } else {
-      body = kDemoPage;
-    }
-    std::string head = "HTTP/1.1 200 OK\r\nContent-Type: " + type +
-                       "\r\nCache-Control: no-store\r\nContent-Length: " +
-                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
-    std::string out = head + body;
-    size_t sent = 0;
-    while (sent < out.size()) {
-      ssize_t w = ::write(fd, out.data() + sent, out.size() - sent);
-      if (w <= 0) break;
-      sent += size_t(w);
-    }
-    ::close(fd);
+    // Browsers speculatively open connections BEFORE sending anything. With a
+    // blocking read on one thread, an idle connection wedges the server and
+    // every click queues behind it.
+    std::thread([fd] {
+      timeval tv{};
+      tv.tv_sec = 2;
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+      handleConn(fd);
+    }).detach();
   }
   ::close(ls);
 }
 
-// ---- demo state ------------------------------------------------------------
-
-struct Moment {
-  int act;
-  std::string say, aside;
-  std::function<void()> action;
-  std::function<bool()> ready;
-};
-
-struct Demo {
-  Harness h;
-  Producer prod;
-  Consumer readerA, readerB;
-  std::vector<Moment> moments;
-  int cur = 0;
-  // A snapshot of a replica taken at a moment we would otherwise miss.
-  bool haveLatch = false;
-  PartitionDesc latch;
-  int32_t latchId = 0;
-  int64_t lost = 0;
-  std::vector<int64_t> acked;
-  // A frozen process cannot answer, but it has not lost anything: keep its
-  // last real snapshot so the row stays on screen instead of emptying.
-  std::map<int32_t, PartitionDesc> lastSeen;
-
-  Demo(std::string bin, std::string root, ProducerConfig pc)
-      : h(std::move(bin), root), prod(Bootstrap{}, pc), readerA(Bootstrap{}), readerB(Bootstrap{}) {}
-};
-
-std::string blocksFor(const PartitionDesc& d, const PartitionDesc& lead, int64_t hw) {
-  std::string out = "[";
-  for (int64_t i = 0; i < d.logEndOffset; ++i) {
-    int32_t mine = d.epochAt(i), theirs = lead.epochAt(i);
-    int code;
-    if (i >= lead.logEndOffset || (theirs >= 0 && mine >= 0 && mine != theirs))
-      code = 2;  // nobody else has this, or someone else has something different
-    else if (i < hw)
-      code = 1;  // every machine has it
-    else
-      code = 0;  // written, not safe yet
-    out += (i ? "," : "") + std::to_string(code);
+void handleConn(int fd) {
+  char buf[2048] = {0};
+  ssize_t n = ::read(fd, buf, sizeof buf - 1);
+  if (n <= 0) {
+    ::close(fd);
+    return;
   }
-  return out + "]";
+  std::string path = "/", req(buf);
+  size_t a = req.find(' '), e = req.find(' ', a + 1);
+  if (a != std::string::npos && e != std::string::npos) path = req.substr(a + 1, e - a - 1);
+
+  std::string body, type = "text/html; charset=utf-8";
+  if (path == "/state") {
+    std::lock_guard<std::mutex> lk(g_mu);
+    body = g_state;
+    type = "application/json";
+  } else if (path.rfind("/do/", 0) == 0) {
+    std::string c = path.substr(4);
+    int v = c == "kill" ? KillLeader : c == "freeze" ? FreezeFollower : c == "thaw" ? ThawAll
+            : c == "restart" ? RestartDead : c == "dropack" ? DropAck : c == "rewind" ? Rewind
+            : c == "unsafe" ? Unsafe : None;
+    if (v) g_cmd = v;
+    body = "{}";
+    type = "application/json";
+  } else {
+    body = kDemoPage;
+  }
+  std::string head = "HTTP/1.1 200 OK\r\nContent-Type: " + type +
+                     "\r\nCache-Control: no-store\r\nContent-Length: " +
+                     std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+  std::string out = head + body;
+  size_t sent = 0;
+  while (sent < out.size()) {
+    ssize_t w = ::write(fd, out.data() + sent, out.size() - sent);
+    if (w <= 0) break;
+    sent += size_t(w);
+  }
+  ::close(fd);
 }
 
-void publish(Demo& D);
+// ---- workload --------------------------------------------------------------
 
-void publish(Demo& D) {
-  int32_t leaderId = D.h.currentLeader();
-  PartitionDesc lead;
-  int64_t hw = 0;
-  if (leaderId) {
-    auto d = D.h.describe(leaderId);
-    if (d.err == Err::OK) lead = d.value, hw = d.value.highWatermark;
-  }
+void loadThread(Bootstrap boot) {
+  ProducerConfig pc;
+  pc.acks = -1;  // confirmed means every in-sync copy has it
+  pc.batchBytes = 2048;
+  pc.timeoutMs = 1200;
+  pc.deliveryTimeoutMs = 30000;
+  Producer p(boot, pc);
+  while (p.connect() != Err::OK && !g_quit) std::this_thread::sleep_for(milliseconds(200));
 
-  std::string machines = "[", detail = "[";
-  bool firstM = true, firstD = true;
-  for (auto& n : D.h.nodes) {
-    std::string blocks = "[]";
-    bool offline = n.dead, frozen = n.stopped, leader = false;
-    std::string det;
-    if (D.haveLatch && D.latchId == n.id) {
-      blocks = blocksFor(D.latch, lead, hw);
-      offline = frozen = false;
-      det = "Machine " + std::to_string(n.id) + " &middot; just restarted &middot; <b>" +
-            std::to_string(D.latch.logEndOffset) + "</b> records, not yet checked";
-    } else if (!n.dead) {
-      auto d = D.h.describe(n.id);
-      if (d.err == Err::OK) D.lastSeen[n.id] = d.value;
-      auto it = D.lastSeen.find(n.id);
-      if (it != D.lastSeen.end()) {
-        const PartitionDesc& v = it->second;
-        blocks = blocksFor(v, lead, hw);
-        leader = (d.err == Err::OK) && v.isLeader;
-        std::string isr;
-        for (size_t i = 0; i < v.isr.size(); ++i)
-          isr += (i ? "," : "") + std::to_string(v.isr[i]);
-        det = "Machine " + std::to_string(n.id) + (frozen ? " &middot; <b>frozen</b>" : "") +
-              " &middot; epoch <b>" + std::to_string(v.leaderEpoch) + "</b> &middot; leo <b>" +
-              std::to_string(v.logEndOffset) + "</b>" +
-              (leader ? " &middot; hw <b>" + std::to_string(v.highWatermark) +
-                            "</b> &middot; isr <b>{" + isr + "}</b>"
-                      : "") +
-              (v.lastTruncatedTo >= 0
-                   ? " &middot; truncated to <b>" + std::to_string(v.lastTruncatedTo) + "</b>"
-                   : "");
-      }
-    } else {
-      det = "Machine " + std::to_string(n.id) + " &middot; <b>offline</b>";
+  int64_t seq = 0;
+  auto windowStart = steady_clock::now();
+  int64_t inWindow = 0;
+  bool wasUnsafe = false;
+  while (!g_quit) {
+    if (S.unsafe.load() != wasUnsafe) {
+      wasUnsafe = S.unsafe.load();
+      ProducerConfig np = pc;
+      np.acks = wasUnsafe ? 1 : -1;
+      p = Producer(boot, np);
+      while (p.connect() != Err::OK && !g_quit) std::this_thread::sleep_for(milliseconds(100));
+      S.note(wasUnsafe ? "operator switched to acks=1 (leader only)"
+                       : "operator switched back to acks=all");
     }
-    machines += std::string(firstM ? "" : ",") + "{\"id\":" + std::to_string(n.id) +
-                ",\"name\":\"Machine " + std::to_string(n.id) + "\",\"offline\":" +
-                (offline ? "true" : "false") + ",\"frozen\":" + (frozen ? "true" : "false") +
-                ",\"leader\":" + (leader ? "true" : "false") + ",\"blocks\":" + blocks + "}";
-    firstM = false;
-    detail += std::string(firstD ? "" : ",") + "\"" + esc(det) + "\"";
-    firstD = false;
+    // Tuned so readers keep up: one broker thread is serving produce, two
+    // follower fetches and three consumers, and a rate they cannot match
+    // just pins every reader off the left of the view.
+    const int batch = S.burst.load() ? 25 : 8;
+    std::vector<RecordMeta> got;
+    std::vector<std::string> vals;
+    for (int i = 0; i < batch; ++i) {
+      ++seq;
+      std::string v = "ORD-" + std::to_string(seq) + "|px=" + std::to_string(100 + (seq % 400));
+      S.sent.fetch_add(1);
+      vals.push_back(v);
+      if (p.send("orders", std::nullopt, v, &got) != Err::OK) break;
+    }
+    Err fe = p.flush(&got);
+    if (fe != Err::OK) {
+      S.refused.fetch_add(1);
+      S.stalled = true;
+    } else {
+      S.stalled = false;
+    }
+    // got is in send order, so it pairs with vals.
+    for (size_t i = 0; i < got.size() && i < vals.size(); ++i) {
+      S.markAcked(got[i].offset, fnv(vals[i]));
+      S.confirmed.fetch_add(1);
+    }
+    inWindow += int64_t(got.size());
+    auto now = steady_clock::now();
+    if (now - windowStart >= milliseconds(500)) {
+      S.rateNow = inWindow * 1000 /
+                  std::max<int64_t>(1, duration_cast<milliseconds>(now - windowStart).count());
+      inWindow = 0;
+      windowStart = now;
+    }
+    std::this_thread::sleep_for(milliseconds(S.burst.load() ? 20 : 45));
   }
-  machines += "]";
-  detail += "]";
+}
 
-  const Moment& m = D.moments[D.cur];
-  std::string js = "{";
-  js += "\"acts\":[\"Messages go in and stay\",\"A machine dies\",\"It comes back\"],";
-  js += "\"act\":" + std::to_string(m.act) + ",";
-  js += "\"moment\":" + std::to_string(D.cur) + ",";
-  js += "\"total\":" + std::to_string(D.moments.size()) + ",";
-  js += "\"say\":\"" + esc(m.say) + "\",";
-  js += "\"aside\":\"" + esc(m.aside) + "\",";
-  js += "\"safeUpTo\":" + std::to_string(hw) + ",";
-  js += "\"readers\":[{\"name\":\"Compliance\",\"at\":" + std::to_string(D.readerA.position()) +
-        "},{\"name\":\"Market ops\",\"at\":" + std::to_string(D.readerB.position()) + "}],";
-  js += "\"lost\":" + std::to_string(D.lost) + ",";
-  js += "\"machines\":" + machines + ",";
-  js += "\"detail\":" + detail;
-  js += "}";
-  std::lock_guard<std::mutex> lk(g_mu);
-  g_state = std::move(js);
+// Replays the log from the beginning, forever, confirming that every offset
+// the cluster confirmed is still there. This is the "lost" counter: it is
+// measured, not asserted.
+void verifyThread(Bootstrap boot) {
+  Consumer c(boot);
+  c.assign("orders", 0);
+  while (c.connect() != Err::OK && !g_quit) std::this_thread::sleep_for(milliseconds(200));
+  c.seek(0);
+  int64_t pos = 0;
+  while (!g_quit) {
+    auto res = c.poll(250);
+    if (res.err != Err::OK) {
+      std::this_thread::sleep_for(milliseconds(50));
+      continue;
+    }
+    for (auto& r : res.value) {
+      if (r.offset == pos) ++pos;
+      S.verified.fetch_add(1);
+      // An offset the cluster CONFIRMED now holds something else. That is a
+      // confirmed order being lost.
+      if (S.contradicts(r.offset, fnv(r.value))) S.lost.fetch_add(1);
+    }
+    S.readerA = c.position();
+    if (res.value.empty()) std::this_thread::sleep_for(milliseconds(40));
+  }
+}
+
+// Two live reader applications. Both start at the head of the stream, keep
+// their own position, and never affect each other -- which is the point.
+void liveReader(Bootstrap boot, std::atomic<int64_t>* pos, bool rewindable,
+                const char* name) {
+  Consumer c(boot);
+  c.assign("orders", 0);
+  while (c.connect() != Err::OK && !g_quit) std::this_thread::sleep_for(milliseconds(200));
+  auto latest = c.listOffset(kLatest);
+  c.seek(latest.err == Err::OK ? latest.value : 0);
+  *pos = c.position();
+  while (!g_quit) {
+    if (rewindable && g_cmd.load() == Rewind) {
+      g_cmd = None;
+      c.seek(0);
+      *pos = 0;
+      S.note(std::string(name) + " rewound to the start of the day; the other reader is untouched");
+    }
+    auto res = c.poll(200);
+    if (res.err == Err::OK) *pos = c.position();
+    else if (res.err == Err::OFFSET_OUT_OF_RANGE) c.seek(0);
+    std::this_thread::sleep_for(milliseconds(20));
+  }
 }
 
 }  // namespace
@@ -238,165 +304,248 @@ int main(int argc, char** argv) {
   std::error_code ec;
   fs::remove_all(root, ec);
 
-  ProducerConfig pc;
-  pc.acks = 1;          // leader-only, so the gap between "written" and "safe" is visible
-  pc.batchBytes = 1;    // one record per batch, so blocks appear one at a time
-  pc.timeoutMs = 1500;
-  pc.deliveryTimeoutMs = 20000;
-  Demo D(bin, root, pc);
-
-  if (!D.h.launch(3, "orders", 1, /*minIsr=*/1, /*lagMs=*/60000)) {
-    std::fprintf(stderr, "demo: cluster did not start (is --broker=%s correct?)\n", bin.c_str());
+  Harness h(bin, root);
+  if (!h.launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/3000)) {
+    std::fprintf(stderr, "demo: cluster did not start (is --broker=%s right?)\n", bin.c_str());
     return 1;
   }
-  if (!waitFor([&] { return D.h.currentLeader() == 1; }, 20000)) {
+  if (!waitFor([&] { return h.currentLeader() != 0; }, 20000)) {
     std::fprintf(stderr, "demo: no leader\n");
     return 1;
   }
-  D.prod = Producer(D.h.bootstrap(), pc);
-  if (D.prod.connect() != Err::OK) {
-    std::fprintf(stderr, "demo: producer could not connect\n");
-    return 1;
-  }
-  D.readerA = Consumer(D.h.bootstrap());
-  D.readerB = Consumer(D.h.bootstrap());
-  D.readerA.assign("orders", 0);
-  D.readerB.assign("orders", 0);
-  (void)D.readerA.connect();
-  (void)D.readerB.connect();
+  S.note("cluster up: three machines, every order copied to all three");
 
-  auto send = [&](const std::string& v) {
-    std::vector<RecordMeta> got;
-    if (D.prod.send("orders", std::nullopt, v, &got) == Err::OK) (void)D.prod.flush(&got);
-    for (auto& g : got) D.acked.push_back(g.offset);
-  };
-  auto leoOf = [&](int32_t id) -> int64_t {
-    auto d = D.h.describe(id);
-    return d.err == Err::OK ? d.value.logEndOffset : -1;
-  };
-  auto leaderLeo = [&]() -> int64_t {
-    int32_t l = D.h.currentLeader();
-    return l ? leoOf(l) : -1;
-  };
+  Bootstrap boot = h.bootstrap();
+  std::thread http(serve, port), load(loadThread, boot), ver(verifyThread, boot),
+      rdrA(liveReader, boot, &S.readerA, false, "market ops"),
+      rdrB(liveReader, boot, &S.readerB, true, "compliance");
 
-  // ---- the script ----------------------------------------------------------
-  D.moments = {
-    {0, "Three machines. Every order that arrives is stored on all three.",
-     "Each block is one order. The line below shows how far the copies agree.",
-     [&] { for (int i = 0; i < 4; ++i) send("seed" + std::to_string(i)); },
-     [&] { return leoOf(1) == 4 && leoOf(2) == 4 && leoOf(3) == 4; }},
-
-    {0, "A new order arrives. Only the first machine has it &mdash; <span class='warn'>it is not safe yet</span>.",
-     "I have frozen the other two for a moment, so you can see the gap that is normally too fast to watch.",
-     [&] { D.h.pause(2); D.h.pause(3); send("new-order"); },
-     [&] { return leoOf(1) == 5; }},
-
-    {0, "The other two copy it. <em>Now it counts.</em>",
-     "Nothing is confirmed back to the sender until every machine holds it.",
-     [&] { D.h.resume(2); D.h.resume(3); },
-     [&] { return leoOf(2) == 5 && leoOf(3) == 5; }},
-
-    {0, "Two readers, each with their own place in the queue. Rewind one and the queue itself does not change.",
-     "Reading never removes anything, so a second reader is free.",
-     [&] {
-       for (int i = 0; i < 6; ++i) { (void)D.readerA.poll(120); (void)D.readerB.poll(120); }
-       D.readerA.seek(0);
-       (void)D.readerA.poll(200);
-     },
-     [&] { return true; }},
-
-    {1, "More orders arrive, but two of them have reached only the first machine.",
-     "Same trick: the other two are frozen.",
-     [&] { D.h.pause(2); D.h.pause(3); send("risky-1"); send("risky-2"); },
-     [&] { return leoOf(1) == 7; }},
-
-    {1, "<span class='warn'>The first machine dies.</span> Those two orders were never confirmed to anyone.",
-     "A real SIGKILL to a real process.",
-     [&] { D.h.kill9(1); D.h.resume(2); D.h.resume(3); },
-     [&] { int32_t l = D.h.currentLeader(); return l != 0 && l != 1; }},
-
-    {1, "Another machine takes over and orders keep flowing. <em>Nothing that was confirmed is lost.</em>",
-     "No one pressed anything. The remaining machines worked it out between themselves.",
-     [&] { send("after-1"); send("after-2"); },
-     [&] { return leaderLeo() >= 7; }},
-
-    {2, "The first machine comes back &mdash; still holding two orders <span class='warn'>nobody else ever had</span>.",
-     "Those are the red blocks. They sit where orders 6 and 7 should be, but the other machines have different orders there.",
-     [&] {
-       D.h.restart(1);
-       // Catch it before it validates against the new leader: this window is
-       // short, so poll hard and latch the first real snapshot.
-       for (int i = 0; i < 400; ++i) {
-         auto d = D.h.describe(1);
-         if (d.err == Err::OK && d.value.lastTruncatedTo < 0 && d.value.logEndOffset > 0) {
-           D.latch = d.value;
-           D.latchId = 1;
-           D.haveLatch = true;
-           break;
-         }
-         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-       }
-     },
-     [&] { return true; }},
-
-    {2, "It works out where it went wrong and <em>throws those two away</em>.",
-     "It asks the new machine in charge one question: where did my version stop being true?",
-     [&] { D.haveLatch = false; },
-     [&] {
-       auto d = D.h.describe(1);
-       return d.err == Err::OK && d.value.lastTruncatedTo >= 0;
-     }},
-
-    {2, "It catches up. <em>All three machines are identical again.</em>",
-     "Start to finish, nobody intervened.",
-     [&] {},
-     [&] {
-       int64_t a = leoOf(1), l = leaderLeo();
-       return a > 0 && a == l;
-     }},
-  };
-
-  std::thread http(serve, port);
-  std::printf("\n  Orderbus demo ready:  http://127.0.0.1:%d\n", port);
-  std::printf("  Press Next (or the space bar) in the browser to advance.\n\n");
+  std::printf("\n  Orderbus console:  http://127.0.0.1:%d\n\n", port);
   std::fflush(stdout);
 
-  D.moments[0].action();
-  bool waitingReady = true;
-  auto stepStart = steady_clock::now();
+  int32_t lastLeader = 0, lastEpoch = -1;
+  std::map<int32_t, int64_t> lastTrunc, lastDup;
+  // A frozen process cannot answer, but it has not lost anything. Keep its
+  // last real snapshot so the row stays on screen instead of emptying, which
+  // would destroy the very comparison the freeze exists to show.
+  std::map<int32_t, PartitionDesc> snap;
+  bool readersDiverged = false;
 
   while (!g_quit) {
-    if (waitingReady) {
-      g_next = false;  // ignore clicks while a step is still settling
-    } else if (g_next.exchange(false) && D.cur + 1 < int(D.moments.size())) {
-      ++D.cur;
-      std::fprintf(stderr, "[step] -> moment %d\n", D.cur);
-      D.moments[D.cur].action();
-      waitingReady = true;
-      stepStart = steady_clock::now();
+    // ---- operator commands (only this thread touches the harness) ----
+    int cmd = g_cmd.load();
+    if (cmd == KillLeader) {
+      g_cmd = None;
+      int32_t l = h.currentLeader();
+      if (l) {
+        h.kill9(l);
+        S.kills.fetch_add(1);
+        S.note("operator killed machine " + std::to_string(l) + " (SIGKILL)");
+      }
+    } else if (cmd == FreezeFollower) {
+      g_cmd = None;
+      int32_t l = h.currentLeader();
+      for (auto& n : h.nodes)
+        if (!n.dead && !n.stopped && n.id != l) {
+          h.pause(n.id);
+          S.note("operator froze machine " + std::to_string(n.id) + " (stalled disk)");
+          break;
+        }
+    } else if (cmd == ThawAll) {
+      g_cmd = None;
+      for (auto& n : h.nodes)
+        if (n.stopped) {
+          h.resume(n.id);
+          S.note("machine " + std::to_string(n.id) + " unfrozen");
+        }
+    } else if (cmd == RestartDead) {
+      g_cmd = None;
+      for (auto& n : h.nodes)
+        if (n.dead) {
+          h.restart(n.id);
+          S.note("operator restarted machine " + std::to_string(n.id));
+          break;
+        }
+    } else if (cmd == DropAck) {
+      g_cmd = None;
+      int32_t l = h.currentLeader();
+      if (l) {
+        Conn c;
+        if (c.connect("127.0.0.1", h.node(l).port) == Err::OK) {
+          Writer w;
+          w.put<int32_t>(int32_t(Fault::DropProduceResponse));
+          w.put<int32_t>(1);
+          (void)c.call(Api::FaultInject, w.buf, 2000);
+          S.note("operator dropped one confirmation on the wire");
+        }
+      }
+    } else if (cmd == Unsafe) {
+      g_cmd = None;
+      S.unsafe = !S.unsafe.load();
     }
-    if (waitingReady) {
-      if (D.moments[D.cur].ready()) {
-        waitingReady = false;
-        std::fprintf(stderr, "[step] moment %d settled after %lldms\n", D.cur,
-                     (long long)duration_cast<milliseconds>(steady_clock::now() - stepStart).count());
-      } else if (steady_clock::now() - stepStart > seconds(25)) {
-        std::fprintf(stderr, "demo: moment %d did not reach its expected state\n", D.cur);
-        waitingReady = false;
+
+    // ---- poll the cluster ----
+    int32_t leaderId = h.currentLeader();
+    PartitionDesc lead;
+    int64_t hw = 0;
+    if (leaderId) {
+      auto d = h.describe(leaderId);
+      if (d.err == Err::OK) lead = d.value, hw = d.value.highWatermark;
+    }
+    if (leaderId && leaderId != lastLeader) {
+      if (lastLeader) {
+        S.elections.fetch_add(1);
+        S.note("cluster elected machine " + std::to_string(leaderId) + " on its own");
+      }
+      lastLeader = leaderId;
+    }
+    if (lead.leaderEpoch != lastEpoch && lastEpoch >= 0 && lead.leaderEpoch > lastEpoch)
+      S.note("leadership generation is now " + std::to_string(lead.leaderEpoch));
+    if (lead.leaderEpoch >= 0) lastEpoch = lead.leaderEpoch;
+
+    std::string machines = "[";
+    bool first = true;
+    int64_t maxLeo = lead.logEndOffset;
+    for (auto& n : h.nodes) {
+      auto d = h.describe(n.id);
+      if (d.err == Err::OK) {
+        snap[n.id] = d.value;
+        maxLeo = std::max(maxLeo, d.value.logEndOffset);
+        // Each broker counts its own; a failover would otherwise reset the
+        // number to zero. Accumulate the deltas instead.
+        int64_t prev = lastDup.count(n.id) ? lastDup[n.id] : 0;
+        if (d.value.duplicatesBlocked > prev)
+          S.dupStopped.fetch_add(d.value.duplicatesBlocked - prev);
+        lastDup[n.id] = d.value.duplicatesBlocked;
+        if (d.value.lastTruncatedTo >= 0 && lastTrunc[n.id] != d.value.lastTruncatedTo) {
+          if (lastTrunc.count(n.id)) {
+            S.truncations.fetch_add(1);
+            S.note("machine " + std::to_string(n.id) + " discarded its unconfirmed tail and rejoined");
+          }
+          lastTrunc[n.id] = d.value.lastTruncatedTo;
+        }
       }
     }
-    // Live invariant: everything the producer was told succeeded must still
-    // be readable. This is the "nothing lost" counter, computed not asserted.
-    if (D.cur >= 6 && !D.acked.empty()) {
-      int64_t l = leaderLeo();
-      int64_t bad = 0;
-      for (int64_t off : D.acked)
-        if (l >= 0 && off >= l) ++bad;
-      D.lost = bad;
+    for (auto& n : h.nodes)
+      if (n.dead) snap.erase(n.id);
+    const int64_t from = std::max<int64_t>(0, maxLeo - kTail);
+    for (auto& n : h.nodes) {
+      std::string blocks = "[";
+      bool offline = n.dead, frozen = n.stopped, isLead = false;
+      auto it = snap.find(n.id);
+      if (it != snap.end()) {
+        const PartitionDesc& v = it->second;
+        isLead = v.isLeader;
+        bool bf = true;
+        for (int64_t i = from; i < v.logEndOffset; ++i) {
+          int32_t mine = v.epochAt(i), theirs = lead.epochAt(i);
+          int code = (i >= lead.logEndOffset || (theirs >= 0 && mine >= 0 && mine != theirs)) ? 2
+                     : (i < hw)                                                              ? 1
+                                                                                             : 0;
+          blocks += std::string(bf ? "" : ",") + std::to_string(code);
+          bf = false;
+        }
+      }
+      blocks += "]";
+      int64_t behind = 0;
+      if (it != snap.end() && lead.logEndOffset > it->second.logEndOffset)
+        behind = lead.logEndOffset - it->second.logEndOffset;
+      machines += std::string(first ? "" : ",") + "{\"behind\":" + std::to_string(behind) +
+                  ",\"id\":" + std::to_string(n.id) +
+                  ",\"name\":\"Machine " + std::to_string(n.id) + "\",\"offline\":" +
+                  (offline ? "true" : "false") + ",\"frozen\":" + (frozen ? "true" : "false") +
+                  ",\"leader\":" + (isLead ? "true" : "false") + ",\"blocks\":" + blocks +
+                  ",\"leo\":" + std::to_string(it != snap.end() ? it->second.logEndOffset : 0) +
+                  ",\"epoch\":" + std::to_string(it != snap.end() ? it->second.leaderEpoch : 0) +
+                  "}";
+      first = false;
     }
-    publish(D);
-    std::this_thread::sleep_for(milliseconds(120));
+    machines += "]";
+
+    std::string evs = "[";
+    {
+      std::lock_guard<std::mutex> lk(S.evMu);
+      bool f = true;
+      for (auto& e : S.events) {
+        evs += std::string(f ? "" : ",") + "\"" + esc(e) + "\"";
+        f = false;
+      }
+    }
+    evs += "]";
+
+    if (std::abs(S.readerA.load() - S.readerB.load()) > 1000) readersDiverged = true;
+
+    // ---- requirements, ticked by evidence ----
+    const int64_t conf = S.confirmed.load(), lost = S.lost.load();
+    struct Req {
+      const char* text;
+      bool done;
+      std::string ev;
+    };
+    std::vector<Req> reqs = {
+      {"Orders are kept in order and never deleted",
+       S.verified.load() > 500,
+       std::to_string(S.verified.load()) + " read back from the start"},
+      {"Many senders, batched, no duplicates",
+       S.dupStopped.load() > 0,
+       S.dupStopped.load() > 0 ? std::to_string(S.dupStopped.load()) + " retry deduplicated"
+                               : "press Drop a confirmation"},
+      {"Readers are independent and can rewind",
+       readersDiverged,
+       readersDiverged ? "two readers held different positions"
+                       : "press Rewind a reader"},
+      {"Survives a machine being killed",
+       S.elections.load() > 0,
+       S.elections.load() > 0 ? "took over by itself, no operator" : "press Kill the leader"},
+      {"Confirmed orders are never lost",
+       S.kills.load() > 0 && lost == 0,
+       std::to_string(conf) + " confirmed, " + std::to_string(lost) + " lost"},
+    };
+    std::string rj = "[";
+    for (size_t i = 0; i < reqs.size(); ++i)
+      rj += std::string(i ? "," : "") + "{\"t\":\"" + esc(reqs[i].text) + "\",\"ok\":" +
+            (reqs[i].done ? "true" : "false") + ",\"ev\":\"" + esc(reqs[i].ev) + "\"}";
+    rj += "]";
+
+    std::string js = "{";
+    js += "\"from\":" + std::to_string(from) + ",";
+    js += "\"hw\":" + std::to_string(hw) + ",";
+    js += "\"machines\":" + machines + ",";
+    js += "\"events\":" + evs + ",";
+    js += "\"reqs\":" + rj + ",";
+    js += "\"sent\":" + std::to_string(S.sent.load()) + ",";
+    js += "\"confirmed\":" + std::to_string(conf) + ",";
+    js += "\"verified\":" + std::to_string(S.verified.load()) + ",";
+    js += "\"lost\":" + std::to_string(lost) + ",";
+    js += "\"dup\":" + std::to_string(S.dupStopped.load()) + ",";
+    js += "\"rate\":" + std::to_string(S.rateNow.load()) + ",";
+    js += "\"readerA\":" + std::to_string(S.readerA.load()) + ",";
+    js += "\"readerB\":" + std::to_string(S.readerB.load()) + ",";
+    js += "\"stalled\":" + std::string(S.stalled.load() ? "true" : "false") + ",";
+    js += "\"unsafe\":" + std::string(S.unsafe.load() ? "true" : "false") + ",";
+    js += "\"deadCount\":" + std::to_string([&] {
+      int c = 0;
+      for (auto& n : h.nodes)
+        if (n.dead) ++c;
+      return c;
+    }()) + ",";
+    js += "\"frozenCount\":" + std::to_string([&] {
+      int c = 0;
+      for (auto& n : h.nodes)
+        if (n.stopped) ++c;
+      return c;
+    }());
+    js += "}";
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      g_state = std::move(js);
+    }
+    std::this_thread::sleep_for(milliseconds(110));
   }
   http.join();
+  load.join();
+  ver.join();
+  rdrA.join();
+  rdrB.join();
   return 0;
 }

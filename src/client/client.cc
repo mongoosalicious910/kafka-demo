@@ -138,6 +138,7 @@ Res<PartitionDesc> describePartition(Conn& c, const std::string& topic, int32_t 
   d.truncating = r.get<int8_t>() != 0;
   d.lastEpoch = r.get<int32_t>();
   d.lastTruncatedTo = r.get<int64_t>();
+  d.duplicatesBlocked = r.get<int64_t>();
   int32_t ne = r.get<int32_t>();
   for (int32_t i = 0; i < ne && !r.bad; ++i) {
     int32_t e = r.get<int32_t>();
@@ -347,8 +348,11 @@ Err Producer::sendBatch(const std::string& topic, int32_t partition, Batch& b,
             }
             continue;
           }
-          // NotLeader / NotEnoughReplicas are transient: refresh and retry.
-          if (code != Code::NotLeaderOrFollower && code != Code::NotEnoughReplicas)
+          // NotLeader / NotEnoughReplicas / RequestTimedOut are all retryable
+          // with the SAME bytes. Giving up on a timed-out batch is what makes
+          // the next batch reuse its sequence number for different records.
+          if (code != Code::NotLeaderOrFollower && code != Code::NotEnoughReplicas &&
+              code != Code::RequestTimedOut)
             return Err::IO;
         }
       } else {

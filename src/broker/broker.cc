@@ -205,9 +205,11 @@ std::optional<std::vector<uint8_t>> Broker::doProduce(int connId, int32_t corrId
   int16_t pepoch = load<int16_t>(p + hdr::kProducerEpoch);
   int32_t bseq = load<int32_t>(p + hdr::kBaseSequence);
   int32_t cnt = load<int32_t>(p + hdr::kRecordCount);
-  auto dd = part->checkProducer(pid, pepoch, bseq, cnt);
+  uint32_t bcrc = load<uint32_t>(p + hdr::kCrc);
+  auto dd = part->checkProducer(pid, pepoch, bseq, cnt, bcrc);
   if (dd.code != Code::None) return produceResp(dd.code, -1);
   if (dd.duplicate) {
+    part->noteDuplicateBlocked();
     // Append NOTHING and answer with the offset the original batch got.
     if (dropProduceResponses_ > 0) {
       --dropProduceResponses_;
@@ -221,7 +223,7 @@ std::optional<std::vector<uint8_t>> Broker::doProduce(int connId, int32_t corrId
   if (res.err != Err::OK) return produceResp(codeOf(res.err), -1);
   int64_t base = res.value;
   int64_t last = part->log().logEndOffset() - 1;
-  part->recordProduce(pid, pepoch, bseq, cnt, base);
+  part->recordProduce(pid, pepoch, bseq, cnt, bcrc, base);
   part->recomputeHighWatermark();
 
   // Fault injection: the write really happened; only the reply is lost.
@@ -325,7 +327,7 @@ void Broker::tick(std::vector<Deferred>& out) {
     if (committed || lost || expired || !part) {
       Code c = committed ? Code::None
                : lost    ? Code::NotEnoughReplicas
-                         : Code::IoError;  // timed out before commit
+                         : Code::RequestTimedOut;  // appended, but not yet committed
       // The response field is the BASE offset. Returning lastOffset here
       // shifted every committed batch's reported offsets forward by its own
       // length, so the producer recorded offsets that do not exist.
@@ -417,6 +419,7 @@ std::vector<uint8_t> Broker::doDescribe(Reader& r) {
   w.put<int8_t>(part->needsTruncation() ? 1 : 0);
   w.put<int32_t>(part->log().lastEpoch());
   w.put<int64_t>(part->lastTruncatedTo());
+  w.put<int64_t>(part->duplicatesBlocked());
   auto em = part->log().epochMap();
   w.put<int32_t>(int32_t(em.size()));
   for (auto& [e, start] : em) {
@@ -841,7 +844,7 @@ std::vector<uint8_t> Broker::doHeartbeat(Reader& r) {
 namespace ob {
 
 Partition::DedupeResult Partition::checkProducer(int64_t pid, int16_t epoch, int32_t baseSeq,
-                                                 int32_t count) const {
+                                                 int32_t count, uint32_t crc) const {
   DedupeResult out;
   if (pid < 0) return out;  // producer is not idempotent; nothing to check
   auto it = producers_.find(pid);
@@ -861,12 +864,19 @@ Partition::DedupeResult Partition::checkProducer(int64_t pid, int16_t epoch, int
 
   const int32_t lastSeq = baseSeq + count - 1;
   for (const auto& e : st.recent) {
-    if (e.baseSeq == baseSeq && e.lastSeq == lastSeq) {
-      // Exactly the batch we already wrote: a retry after a lost response.
-      out.duplicate = true;
-      out.cachedBaseOffset = e.baseOffset;
+    if (e.baseSeq != baseSeq || e.lastSeq != lastSeq) continue;
+    if (e.crc != crc) {
+      // Same sequence range, DIFFERENT records. The sender reused a sequence
+      // number for a new batch, which happens when it gave up on one whose
+      // outcome it never learned. Accepting this as a duplicate would hand
+      // back offsets holding something else entirely.
+      out.code = Code::OutOfOrderSequence;
       return out;
     }
+    // Exactly the batch we already wrote: a retry after a lost response.
+    out.duplicate = true;
+    out.cachedBaseOffset = e.baseOffset;
+    return out;
   }
   if (baseSeq == st.lastSeq + 1) return out;  // the expected next batch
   if (baseSeq > st.lastSeq + 1) {
@@ -879,7 +889,7 @@ Partition::DedupeResult Partition::checkProducer(int64_t pid, int16_t epoch, int
 }
 
 void Partition::recordProduce(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count,
-                              int64_t baseOffset) {
+                              uint32_t crc, int64_t baseOffset) {
   if (pid < 0) return;
   ProducerState& st = producers_[pid];
   if (epoch > st.epoch) {
@@ -888,7 +898,7 @@ void Partition::recordProduce(int64_t pid, int16_t epoch, int32_t baseSeq, int32
     st.recent.clear();
   }
   st.lastSeq = baseSeq + count - 1;
-  st.recent.push_back({baseSeq, st.lastSeq, baseOffset});
+  st.recent.push_back({baseSeq, st.lastSeq, crc, baseOffset});
   // Bounded: only enough history to recognise a retry of anything that could
   // still be in flight.
   while (st.recent.size() > kRecentBatches) st.recent.pop_front();
@@ -915,7 +925,8 @@ void Partition::rebuildProducerState() {
       int16_t pepoch = load<int16_t>(b + hdr::kProducerEpoch);
       int32_t bseq = load<int32_t>(b + hdr::kBaseSequence);
       int32_t cnt = load<int32_t>(b + hdr::kRecordCount);
-      if (pid >= 0 && bseq >= 0) recordProduce(pid, pepoch, bseq, cnt, base);
+      uint32_t bcrc = load<uint32_t>(b + hdr::kCrc);
+      if (pid >= 0 && bseq >= 0) recordProduce(pid, pepoch, bseq, cnt, bcrc, base);
       advanced = base + load<int32_t>(b + hdr::kLastOffsetDelta) + 1;
       pos += total;
     }

@@ -32,6 +32,7 @@ const char* codeName(Code c) {
     case Code::OutOfOrderSequence: return "OUT_OF_ORDER_SEQUENCE_NUMBER";
     case Code::InvalidProducerEpoch: return "INVALID_PRODUCER_EPOCH";
     case Code::UnknownProducerId: return "UNKNOWN_PRODUCER_ID";
+    case Code::RequestTimedOut: return "REQUEST_TIMED_OUT";
   }
   return "?";
 }

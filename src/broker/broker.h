@@ -76,14 +76,18 @@ class Partition {
     bool duplicate = false;
     int64_t cachedBaseOffset = -1;
   };
-  DedupeResult checkProducer(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count) const;
-  void recordProduce(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count,
+  DedupeResult checkProducer(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count,
+                             uint32_t crc) const;
+  void recordProduce(int64_t pid, int16_t epoch, int32_t baseSeq, int32_t count, uint32_t crc,
                      int64_t baseOffset);
   // Rebuilds dedupe state by reading producer ids and sequence numbers back
   // out of the log's batch headers. This is what makes idempotence survive a
   // failover: the state lives in the replicated data, not beside it.
   void rebuildProducerState();
   size_t trackedProducers() const { return producers_.size(); }
+  // How many retried batches this replica recognised and refused to append.
+  int64_t duplicatesBlocked() const { return dupBlocked_; }
+  void noteDuplicateBlocked() { ++dupBlocked_; }
 
   // --- follower side ---
   void setHighWatermarkFromLeader(int64_t hw);
@@ -110,6 +114,7 @@ class Partition {
     int32_t lastSeq = -1;
     struct Entry {
       int32_t baseSeq, lastSeq;
+      uint32_t crc;  // two different batches can claim the same range
       int64_t baseOffset;
     };
     std::deque<Entry> recent;  // bounded; see kRecentBatches
@@ -125,6 +130,7 @@ class Partition {
   bool confirmed_ = false;
   int64_t lastTruncatedTo_ = -1;
   std::map<int64_t, ProducerState> producers_;
+  int64_t dupBlocked_ = 0;
 };
 
 struct Deferred {
