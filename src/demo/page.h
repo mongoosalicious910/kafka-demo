@@ -113,7 +113,7 @@ footer{border-top:1px solid var(--edge);padding:11px 24px;display:grid;
 <header>
   <div class="brand">ORDER<i>BUS</i></div>
   <div class="seg" id="seg">
-    <button data-s="0">Slow</button><button data-s="1">Steady</button><button data-s="2">Load</button>
+    <button data-s="0">Slow</button><button data-s="1">Steady</button><button data-s="2">Load</button><button data-s="3">Pause</button>
   </div>
   <div class="chip"><b id="rate">0</b> orders/sec</div>
   <div class="chip" id="upchip"><b id="up">3</b>/3 machines up</div>
@@ -189,7 +189,7 @@ function render(s){
   [...$('seg').children].forEach(b=>b.setAttribute('aria-pressed', +b.dataset.s===s.speed));
   setText($('up'),String(3-s.deadCount));
   $('upchip').className='chip'+(s.deadCount?' hot':'');
-  setText($('stall'),s.stalled?'senders waiting':'flowing');
+  setText($('stall'),s.speed===3?'paused':s.stalled?'senders waiting':'flowing');
   $('stall').className='chip'+(s.stalled?' warn':'');
   setText($('modechip'),s.unsafe?'UNSAFE: confirmed by one machine':'confirmed = on all copies');
   $('modechip').className='chip'+(s.unsafe?' hot':'');

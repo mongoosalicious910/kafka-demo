@@ -128,6 +128,31 @@ TEST_F(Cluster, DedupeSurvivesFailover) {
                         << " times after the failover";
 }
 
+// 2b. An acks=all batch that timed out is still uncommitted. Its retry is a
+// duplicate, but must NOT be confirmed until the ISR has it (I1): otherwise
+// killing the leader loses a record the producer was told was safe.
+TEST_F(Cluster, RetryOfUncommittedBatchIsNotConfirmedEarly) {
+  launch(3, "orders", 1, /*minIsr=*/2, /*lagMs=*/30000);  // followers stay in the ISR
+  ASSERT_TRUE(waitFor([&] { return currentLeader() == 1; }, 10000));
+  ProducerConfig pc;
+  pc.timeoutMs = 400;
+  pc.deliveryTimeoutMs = 3000;  // several retries, all while the followers are frozen
+  Producer prod(allBrokers(), pc);
+  ASSERT_EQ(prod.connect(), Err::OK);
+
+  pause(2);
+  pause(3);
+  std::vector<RecordMeta> acked;
+  ASSERT_EQ(prod.send("orders", std::nullopt, "only-on-leader", &acked), Err::OK);
+  EXPECT_NE(prod.flush(&acked), Err::OK) << "confirmed a record only the leader holds";
+  EXPECT_TRUE(acked.empty());
+  auto d = describe(1);
+  ASSERT_EQ(d.err, Err::OK);
+  EXPECT_EQ(d.value.highWatermark, 0);
+  resume(2);
+  resume(3);
+}
+
 // 3. Two producers interleaving on one partition keep independent sequences.
 TEST_F(Cluster, ConcurrentProducersHaveIndependentSequences) {
   launch(3, "orders", 1, /*minIsr=*/2);

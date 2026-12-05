@@ -208,23 +208,24 @@ std::optional<std::vector<uint8_t>> Broker::doProduce(int connId, int32_t corrId
   uint32_t bcrc = load<uint32_t>(p + hdr::kCrc);
   auto dd = part->checkProducer(pid, pepoch, bseq, cnt, bcrc);
   if (dd.code != Code::None) return produceResp(dd.code, -1);
+  int64_t base, last;
   if (dd.duplicate) {
+    // Append NOTHING; answer with the offset the original batch got. The
+    // original may still be uncommitted (its first attempt timed out), so the
+    // retry goes through the same acks gate below -- confirming it here
+    // immediately would acknowledge a record only the leader holds (I1).
     part->noteDuplicateBlocked();
-    // Append NOTHING and answer with the offset the original batch got.
-    if (dropProduceResponses_ > 0) {
-      --dropProduceResponses_;
-      return std::nullopt;
-    }
-    return produceResp(Code::None, dd.cachedBaseOffset);
+    base = dd.cachedBaseOffset;
+    last = base + cnt - 1;
+  } else {
+    std::vector<uint8_t> batch(p, p + n);
+    auto res = part->log().append(batch, part->leaderEpoch());
+    if (res.err != Err::OK) return produceResp(codeOf(res.err), -1);
+    base = res.value;
+    last = part->log().logEndOffset() - 1;
+    part->recordProduce(pid, pepoch, bseq, cnt, bcrc, base);
+    part->recomputeHighWatermark();
   }
-
-  std::vector<uint8_t> batch(p, p + n);
-  auto res = part->log().append(batch, part->leaderEpoch());
-  if (res.err != Err::OK) return produceResp(codeOf(res.err), -1);
-  int64_t base = res.value;
-  int64_t last = part->log().logEndOffset() - 1;
-  part->recordProduce(pid, pepoch, bseq, cnt, bcrc, base);
-  part->recomputeHighWatermark();
 
   // Fault injection: the write really happened; only the reply is lost.
   if (dropProduceResponses_ > 0) {

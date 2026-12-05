@@ -43,7 +43,7 @@ volatile sig_atomic_t g_childPids[8] = {0};
 std::atomic<bool> g_quit{false};
 std::atomic<int> g_cmd{0};  // see Cmd
 enum Cmd { None = 0, KillLeader, FreezeFollower, ThawAll, RestartDead, DropAck, Rewind, Unsafe };
-// 0 slow enough to watch one order at a time, 1 steady, 2 bursty load.
+// 0 slow enough to watch one order at a time, 1 steady, 2 bursty load, 3 paused.
 std::atomic<int> g_speed{0};
 
 struct Shared {
@@ -53,6 +53,9 @@ struct Shared {
   // The verifier is NOT one of these: it replays from the beginning forever
   // and is reported by the "read back" counter instead.
   std::atomic<int64_t> readerA{0}, readerB{0};
+  // Orders the compliance reader re-read after a rewind. Catch-up takes one
+  // poll, too fast to see in the positions, so the replay itself is counted.
+  std::atomic<int64_t> replayed{0};
   std::atomic<int64_t> rateNow{0};
   std::atomic<bool> burst{true}, unsafe{false}, stalled{false};
   std::atomic<int64_t> kills{0}, elections{0}, truncations{0};
@@ -76,7 +79,10 @@ struct Shared {
   void markAcked(int64_t off, uint32_t h) {
     std::lock_guard<std::mutex> lk(ackMu);
     if (off >= int64_t(ackedHash.size())) ackedHash.resize(size_t(off) + 8192, 0);
-    ackedHash[size_t(off)] = h ? h : 1;
+    // Keep the FIRST confirmation. A later one with different content means
+    // the original was lost and the offset refilled; overwriting it here
+    // would hide that from the verifier.
+    if (ackedHash[size_t(off)] == 0) ackedHash[size_t(off)] = h ? h : 1;
     if (off > ackedMax) ackedMax = off;
   }
   // Returns true if this offset was confirmed with DIFFERENT content.
@@ -159,7 +165,7 @@ void handleConn(int fd) {
     std::string c = path.substr(4);
     if (c.rfind("speed", 0) == 0 && c.size() == 6) {
       int sp = c[5] - '0';
-      if (sp >= 0 && sp <= 2) g_speed = sp;
+      if (sp >= 0 && sp <= 3) g_speed = sp;
     } else {
       int v = c == "kill" ? KillLeader : c == "freeze" ? FreezeFollower : c == "thaw" ? ThawAll
               : c == "restart" ? RestartDead : c == "dropack" ? DropAck : c == "rewind" ? Rewind
@@ -213,6 +219,14 @@ void loadThread(Bootstrap boot) {
     // actually watch a block appear and the copies catch up. Load is bursty,
     // which is the workload the brief describes.
     const int sp = g_speed.load();
+    if (sp == 3) {  // paused: send nothing; the cluster and readers keep running
+      S.rateNow = 0;
+      S.stalled = false;
+      inWindow = 0;
+      windowStart = steady_clock::now();
+      std::this_thread::sleep_for(milliseconds(100));
+      continue;
+    }
     if (sp == 2) {
       // flip between a lull and a spike every few seconds
       static auto flip = steady_clock::now();
@@ -281,7 +295,6 @@ void verifyThread(Bootstrap boot) {
       // confirmed order being lost.
       if (S.contradicts(r.offset, fnv(r.value))) S.lost.fetch_add(1);
     }
-    S.readerA = c.position();
     if (res.value.empty()) std::this_thread::sleep_for(milliseconds(40));
   }
 }
@@ -296,15 +309,21 @@ void liveReader(Bootstrap boot, std::atomic<int64_t>* pos, bool rewindable,
   auto latest = c.listOffset(kLatest);
   c.seek(latest.err == Err::OK ? latest.value : 0);
   *pos = c.position();
+  bool replaying = false;
   while (!g_quit) {
     if (rewindable && g_cmd.load() == Rewind) {
       g_cmd = None;
       c.seek(0);
       *pos = 0;
+      replaying = true;
       S.note(std::string(name) + " rewound to the start of the day; the other reader is untouched");
     }
     auto res = c.poll(200);
-    if (res.err == Err::OK) *pos = c.position();
+    if (res.err == Err::OK) {
+      *pos = c.position();
+      if (replaying && res.value.empty()) replaying = false;
+      if (replaying) S.replayed.fetch_add(int64_t(res.value.size()));
+    }
     else if (res.err == Err::OFFSET_OUT_OF_RANGE) c.seek(0);
     std::this_thread::sleep_for(milliseconds(20));
   }
@@ -362,12 +381,12 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
 
   int32_t lastLeader = 0, lastEpoch = -1;
+  int64_t lastHw = 0;
   std::map<int32_t, int64_t> lastTrunc, lastDup;
   // A frozen process cannot answer, but it has not lost anything. Keep its
   // last real snapshot so the row stays on screen instead of emptying, which
   // would destroy the very comparison the freeze exists to show.
   std::map<int32_t, PartitionDesc> snap;
-  bool readersDiverged = false;
 
   while (!g_quit) {
     // ---- operator commands (only this thread touches the harness) ----
@@ -427,10 +446,14 @@ int main(int argc, char** argv) {
     // ---- poll the cluster ----
     int32_t leaderId = h.currentLeader();
     PartitionDesc lead;
-    int64_t hw = 0;
+    // With no reachable leader (killed while the followers are frozen) there
+    // is nothing to compare against: keep the last known high-water mark and
+    // mark nothing as doomed, instead of painting every block red.
+    bool haveLead = false;
+    int64_t hw = lastHw;
     if (leaderId) {
       auto d = h.describe(leaderId);
-      if (d.err == Err::OK) lead = d.value, hw = d.value.highWatermark;
+      if (d.err == Err::OK) lead = d.value, hw = lastHw = d.value.highWatermark, haveLead = true;
     }
     if (leaderId && leaderId != lastLeader) {
       if (lastLeader) {
@@ -468,6 +491,7 @@ int main(int argc, char** argv) {
     }
     for (auto& n : h.nodes)
       if (n.dead) snap.erase(n.id);
+    for (auto& [id, v] : snap) maxLeo = std::max(maxLeo, v.logEndOffset);
     const int64_t from = std::max<int64_t>(0, maxLeo - kTail);
     for (auto& n : h.nodes) {
       std::string blocks = "[";
@@ -479,7 +503,7 @@ int main(int argc, char** argv) {
         bool bf = true;
         for (int64_t i = from; i < v.logEndOffset; ++i) {
           int32_t mine = v.epochAt(i), theirs = lead.epochAt(i);
-          int code = (i >= lead.logEndOffset || (theirs >= 0 && mine >= 0 && mine != theirs)) ? 2
+          int code = haveLead && (i >= lead.logEndOffset || (theirs >= 0 && mine >= 0 && mine != theirs)) ? 2
                      : (i < hw)                                                              ? 1
                                                                                              : 0;
           blocks += std::string(bf ? "" : ",") + std::to_string(code);
@@ -513,8 +537,6 @@ int main(int argc, char** argv) {
     }
     evs += "]";
 
-    if (std::abs(S.readerA.load() - S.readerB.load()) > 1000) readersDiverged = true;
-
     // ---- requirements, ticked by evidence ----
     const int64_t conf = S.confirmed.load(), lost = S.lost.load();
     struct Req {
@@ -531,9 +553,10 @@ int main(int argc, char** argv) {
        S.dupStopped.load() > 0 ? std::to_string(S.dupStopped.load()) + " retry deduplicated"
                                : "press Drop a confirmation"},
       {"Readers are independent and can rewind",
-       readersDiverged,
-       readersDiverged ? "two readers held different positions"
-                       : "press Rewind a reader"},
+       S.replayed.load() > 0,
+       S.replayed.load() > 0
+           ? "compliance re-read " + std::to_string(S.replayed.load()) + "; market ops kept its place"
+           : "press Rewind a reader"},
       {"Survives a machine being killed",
        S.elections.load() > 0,
        S.elections.load() > 0 ? "took over by itself, no operator" : "press Kill the leader"},
